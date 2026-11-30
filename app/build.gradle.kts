@@ -124,6 +124,8 @@ dependencies {
   implementation(libs.kotlinx.coroutines.core)
   implementation(libs.kotlinx.serialization.json)
   implementation(libs.mlkit.barcode.scanning)
+  // Real, scannable QR codes (UPI payment QR + receipt verification)
+  implementation(libs.zxing.core)
   // implementation(libs.logging.interceptor)
   // implementation(libs.moshi.kotlin)
   // implementation(libs.okhttp)

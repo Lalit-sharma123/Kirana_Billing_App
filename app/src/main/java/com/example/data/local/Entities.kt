@@ -1,5 +1,6 @@
 package com.example.data.local
 
+import androidx.room.ColumnInfo
 import androidx.room.Embedded
 import androidx.room.Entity
 import androidx.room.ForeignKey
@@ -56,6 +57,9 @@ data class TenantEntity(
     val receiptFooter: String = "Thank you for shopping with us! Visit again.",
     val publicCatalogEnabled: Boolean = true,
     val storeHours: String = "7:00 AM - 10:00 PM",
+    /** Store's UPI ID (VPA) used to generate the payment QR at checkout. Added in DB v2. */
+    @ColumnInfo(defaultValue = "")
+    val upiId: String = "",
     val subscriptionPlanId: String = "plan_trial",
     val subscriptionStatus: SubscriptionStatus = SubscriptionStatus.TRIAL,
     val trialEndsAt: Long = System.currentTimeMillis() + 14L * 86_400_000L,
@@ -403,6 +407,17 @@ data class BillWithDetails(
         entityColumn = "billId"
     )
     val payments: List<BillPaymentEntity>
+)
+
+/** Per-store usage roll-up shown in the Platform Admin console. */
+data class TenantUsageStats(
+    val tenantId: String,
+    val productCount: Int,
+    val billCount: Int,
+    val gmvPaise: Long,
+    val staffCount: Int,
+    val customerCount: Int,
+    val lastBillAt: Long?
 )
 
 data class StaffMemberSummary(

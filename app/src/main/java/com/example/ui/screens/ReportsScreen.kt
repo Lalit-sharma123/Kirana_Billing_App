@@ -18,7 +18,18 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.CurrencyRupee
 import androidx.compose.material.icons.filled.Receipt
-import androidx.compose.material.icons.filled.TrendingUp
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.TrendingUp
+import androidx.compose.material.icons.filled.FileDownload
+import androidx.compose.material.icons.filled.Savings
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.TopAppBar
+import androidx.compose.ui.platform.LocalContext
+import com.example.domain.SalesAnalytics
+import com.example.ui.components.SimpleBarChart
+import com.example.util.CsvExporter
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
@@ -56,15 +67,38 @@ private enum class ReportRange(val label: String) {
     ALL("All Time")
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ReportsScreen(
+    viewModel: KiranaViewModel,
+    tenantContext: TenantContext,
+    onBack: () -> Unit
+) {
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Sales reports") },
+                navigationIcon = {
+                    IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back") }
+                }
+            )
+        }
+    ) { inner ->
+        Column(Modifier.fillMaxSize().padding(inner)) {
+            ReportsContent(viewModel, tenantContext)
+        }
+    }
+}
+
+@Composable
+private fun ReportsContent(
     viewModel: KiranaViewModel,
     tenantContext: TenantContext
 ) {
     if (!tenantContext.hasPermission(Permission.VIEW_REPORTS)) {
         Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
             EmptyStateCard(
-                icon = Icons.Default.TrendingUp,
+                icon = Icons.AutoMirrored.Filled.TrendingUp,
                 title = "Analytics Restricted",
                 description = "Your current role (${tenantContext.role.label}) does not have permission to view store financial reports."
             )
@@ -121,6 +155,13 @@ fun ReportsScreen(
     }
 
     val lowStockCount = remember(products) { products.count { it.stockQuantity <= it.minStockLevel } }
+    val context = LocalContext.current
+    val canSeeCosts = tenantContext.hasPermission(Permission.VIEW_PURCHASE_COSTS)
+    val profit = remember(filteredBills, products) { if (canSeeCosts) SalesAnalytics.estimatedProfit(filteredBills, products) else 0L }
+    val chartDays = if (range == ReportRange.MONTH || range == ReportRange.ALL) 14 else 7
+    val trend = remember(bills, chartDays) { SalesAnalytics.dailyTotals(bills, chartDays) }
+    val dayFmt = remember { java.text.SimpleDateFormat("d", java.util.Locale.ENGLISH) }
+    val voidedCount = remember(bills, range) { bills.count { it.bill.status != BillStatus.COMPLETED } }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -128,8 +169,22 @@ fun ReportsScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
-            Text("Sales & Store Analytics", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-            Text(tenantContext.tenant.name, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(tenantContext.tenant.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text("Completed bills only. Voided and refunded bills are excluded.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                androidx.compose.material3.FilledTonalButton(
+                    onClick = {
+                        val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmm", java.util.Locale.ENGLISH).format(java.util.Date())
+                        CsvExporter.share(context, "sales_${range.name.lowercase()}_$stamp.csv", CsvExporter.billsToCsv(filteredBills))
+                    },
+                    enabled = filteredBills.isNotEmpty()
+                ) {
+                    Icon(Icons.Default.FileDownload, contentDescription = null)
+                    Text(" CSV")
+                }
+            }
             Spacer(Modifier.height(8.dp))
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -157,6 +212,37 @@ fun ReportsScreen(
                     icon = Icons.Default.Receipt,
                     modifier = Modifier.weight(1f)
                 )
+            }
+        }
+
+        if (canSeeCosts) {
+            item {
+                DashboardMetricCard(
+                    title = "Estimated gross profit",
+                    value = PricingCalculator.formatInr(profit),
+                    subtitle = if (totalSales > 0) "${(profit * 100 / totalSales)}% margin • based on current purchase prices" else "Based on current purchase prices",
+                    icon = Icons.Default.Savings,
+                    tint = MaterialTheme.colorScheme.tertiary
+                )
+            }
+        }
+
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Daily sales • last $chartDays days", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    SimpleBarChart(
+                        values = trend.map { it.second },
+                        labels = trend.map { dayFmt.format(java.util.Date(it.first)) },
+                        valueFormatter = { PricingCalculator.formatInr(it) }
+                    )
+                    if (voidedCount > 0) {
+                        Text("$voidedCount voided/refunded bill(s) in history", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
             }
         }
 
@@ -230,7 +316,7 @@ fun ReportsScreen(
                 title = "Inventory Health",
                 value = "${products.size} Active SKUs",
                 subtitle = "$lowStockCount item(s) need restocking",
-                icon = Icons.Default.TrendingUp
+                icon = Icons.AutoMirrored.Filled.TrendingUp
             )
         }
     }

@@ -13,6 +13,7 @@ import com.example.data.repository.KiranaRepository
 import com.example.data.session.SessionPreferences
 import com.example.ui.KiranaApp
 import com.example.ui.KiranaViewModel
+import com.example.ui.admin.AdminViewModel
 import com.example.ui.theme.KiranaHubTheme
 
 class MainActivity : ComponentActivity() {
@@ -28,11 +29,14 @@ class MainActivity : ComponentActivity() {
             val viewModel: KiranaViewModel = viewModel(
                 factory = KiranaViewModel.Factory(repository, sessionPreferences)
             )
+            val adminViewModel: AdminViewModel = viewModel(
+                factory = AdminViewModel.Factory(repository, sessionPreferences)
+            )
             val sessionState by viewModel.sessionState.collectAsStateWithLifecycle()
             val useDarkTheme = sessionState.darkTheme || isSystemInDarkTheme()
 
             KiranaHubTheme(darkTheme = useDarkTheme) {
-                KiranaApp(viewModel = viewModel)
+                KiranaApp(viewModel = viewModel, adminViewModel = adminViewModel)
             }
         }
     }

@@ -96,6 +96,9 @@ class KiranaViewModel(
     private val _tenantContext = MutableStateFlow<TenantContext?>(null)
     val tenantContext: StateFlow<TenantContext?> = _tenantContext.asStateFlow()
 
+    private val _adminUsesDefaultPassword = MutableStateFlow(false)
+    val adminUsesDefaultPassword = _adminUsesDefaultPassword.asStateFlow()
+
     private val _cartState = MutableStateFlow(PosCartState())
     val cartState: StateFlow<PosCartState> = _cartState.asStateFlow()
 
@@ -105,6 +108,8 @@ class KiranaViewModel(
     init {
         viewModelScope.launch {
             repository.ensurePlatformPlansSeeded()
+            repository.ensurePlatformAdminSeeded()
+            _adminUsesDefaultPassword.value = repository.isAdminUsingDefaultPassword()
         }
         // Automatically restore persisted session & live-update TenantEntity when settings/seq change
         viewModelScope.launch {
@@ -116,7 +121,11 @@ class KiranaViewModel(
                 } else {
                     repository.observeTenant(tid).flatMapLatest { liveTenant ->
                         val resolved = repository.resolveTenantContext(uid, tid)
-                        if (resolved != null && liveTenant != null) {
+                        if (resolved == null) {
+                            // Store deleted or this user's access was revoked: end the session
+                            sessionPreferences.clearSession()
+                            flowOf(null)
+                        } else if (liveTenant != null) {
                             flowOf(resolved.copy(tenant = liveTenant))
                         } else {
                             flowOf(resolved)
@@ -186,33 +195,6 @@ class KiranaViewModel(
             if (ctx == null) flowOf(emptyList()) else repository.observeTenantAuditLogs(ctx.tenant.id)
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
-    // Super Admin State
-    val allTenantsForSuperAdmin: StateFlow<List<TenantEntity>> = tenantContext
-        .flatMapLatest { ctx ->
-            if (ctx != null && ctx.user.isSuperAdmin) {
-                repository.observeAllTenantsForSuperAdmin(ctx.user)
-            } else {
-                flowOf(emptyList())
-            }
-        }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
-    val allAuditLogsForSuperAdmin: StateFlow<List<AuditLogEntity>> = tenantContext
-        .flatMapLatest { ctx ->
-            if (ctx != null && ctx.user.isSuperAdmin) {
-                repository.observeAllAuditLogsForSuperAdmin(ctx.user)
-            } else {
-                flowOf(emptyList())
-            }
-        }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
-    val globalBillCount: StateFlow<Int> = repository.observeGlobalBillCount()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
-
-    val globalGmvPaise: StateFlow<Long> = repository.observeGlobalGmvPaise()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0L)
 
     // Public Customer Storefront
     val publicTenants: StateFlow<List<TenantEntity>> = repository.observePublicTenants()
@@ -303,6 +285,45 @@ class KiranaViewModel(
                 onError(it.message ?: "Registration failed")
             }
             _authLoading.value = false
+        }
+    }
+
+    fun loginPlatformAdmin(phone: String, password: String, onError: (String) -> Unit) {
+        viewModelScope.launch {
+            _authLoading.value = true
+            repository.loginPlatformAdmin(phone, password)
+                .onSuccess { admin ->
+                    _cartState.value = PosCartState()
+                    sessionPreferences.setAdminSession(admin.id)
+                    _events.emit("Signed in to Admin Console")
+                }
+                .onFailure { onError(it.message ?: "Admin login failed") }
+            _authLoading.value = false
+        }
+    }
+
+    /** Quick UPI setup from the checkout screen. */
+    fun saveUpiId(upiId: String, onDone: () -> Unit, onError: (String) -> Unit) {
+        val ctx = _tenantContext.value ?: return
+        viewModelScope.launch {
+            repository.updateStoreSettings(ctx, ctx.tenant.copy(upiId = upiId.trim()))
+                .onSuccess {
+                    _events.emit("UPI ID saved. Payment QR is ready.")
+                    onDone()
+                }
+                .onFailure { onError(it.message ?: "Could not save UPI ID") }
+        }
+    }
+
+    fun changeOwnPassword(current: String, new: String, onDone: () -> Unit, onError: (String) -> Unit) {
+        val ctx = _tenantContext.value ?: return
+        viewModelScope.launch {
+            repository.changeOwnPassword(ctx.user.id, current, new)
+                .onSuccess {
+                    _events.emit("Password updated")
+                    onDone()
+                }
+                .onFailure { onError(it.message ?: "Could not change password") }
         }
     }
 
@@ -649,12 +670,18 @@ class KiranaViewModel(
         }
     }
 
-    fun changeSubscriptionPlan(planId: String, annual: Boolean) {
+    val pendingPlanRequests: StateFlow<List<AuditLogEntity>> = tenantContext
+        .flatMapLatest { ctx ->
+            if (ctx == null) flowOf(emptyList()) else repository.observePendingPlanRequestsForTenant(ctx.tenant.id)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    fun requestPlanChange(planId: String, annual: Boolean) {
         val ctx = _tenantContext.value ?: return
         viewModelScope.launch {
-            repository.changeSubscriptionPlan(ctx, planId, annual)
-                .onSuccess { _events.emit("Subscription updated") }
-                .onFailure { _events.emit(it.message ?: "Failed to update subscription") }
+            repository.requestPlanChange(ctx, planId, annual)
+                .onSuccess { _events.emit("Upgrade request sent. Your plan activates once the platform admin approves it.") }
+                .onFailure { _events.emit(it.message ?: "Could not send request") }
         }
     }
 
@@ -676,24 +703,6 @@ class KiranaViewModel(
             repository.updateStaffRole(ctx, membershipId, role, active)
                 .onSuccess { _events.emit("Staff role updated") }
                 .onFailure { _events.emit(it.message ?: "Update failed") }
-        }
-    }
-
-    fun toggleTenantSuspension(tenantId: String, suspended: Boolean) {
-        val user = _tenantContext.value?.user ?: return
-        viewModelScope.launch {
-            repository.toggleTenantSuspension(user, tenantId, suspended)
-                .onSuccess { _events.emit(if (suspended) "Store suspended" else "Store activated") }
-                .onFailure { _events.emit(it.message ?: "Failed") }
-        }
-    }
-
-    fun updateSubscriptionPlanConfig(plan: SubscriptionPlanEntity) {
-        val user = _tenantContext.value?.user ?: return
-        viewModelScope.launch {
-            repository.updateSubscriptionPlanConfig(user, plan)
-                .onSuccess { _events.emit("Updated plan ${plan.name}") }
-                .onFailure { _events.emit(it.message ?: "Plan update failed") }
         }
     }
 

@@ -403,20 +403,31 @@ fun PosBillingScreen(
     }
 
     if (showPaymentDialog) {
+        var submitting by remember { mutableStateOf(false) }
         PaymentDialog(
             grandTotalPaise = cartState.grandTotalPaise,
             selectedCustomer = cartState.selectedCustomer,
+            storeName = tenantContext.tenant.name,
+            upiId = tenantContext.tenant.upiId,
+            paymentRef = "${tenantContext.tenant.invoicePrefix}${cartState.idempotencyKey.take(8).uppercase()}",
+            isSubmitting = submitting,
+            onSaveUpiId = if (tenantContext.hasPermission(Permission.MANAGE_STORE_SETTINGS)) {
+                { vpa, onDone, onErr -> viewModel.saveUpiId(vpa, onDone, onErr) }
+            } else null,
             onDismiss = { showPaymentDialog = false },
             onConfirmPayment = { payments, notes ->
                 posError = null
+                submitting = true
                 viewModel.completeBill(
                     payments = payments,
                     notes = notes,
                     onSuccess = { bill ->
+                        submitting = false
                         showPaymentDialog = false
                         onBillCompleted(bill.id)
                     },
                     onError = { err ->
+                        submitting = false
                         showPaymentDialog = false
                         posError = err
                     }

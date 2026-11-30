@@ -223,7 +223,7 @@ class MultiTenantIsolationTest {
         val voidRes = repo.voidOrRefundBill(cashierCtx, "non-existent", BillStatus.VOIDED, "test")
         assertTrue(voidRes.exceptionOrNull() is SecurityException)
 
-        val subRes = repo.changeSubscriptionPlan(cashierCtx, "plan_pro", annualBilling = false)
+        val subRes = repo.requestPlanChange(cashierCtx, "plan_pro", annualBilling = false)
         assertTrue(subRes.exceptionOrNull() is SecurityException)
     }
 }

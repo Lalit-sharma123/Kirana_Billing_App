@@ -424,266 +424,31 @@ fun LooseItemDialog(
     )
 }
 
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-fun PaymentDialog(
-    grandTotalPaise: Long,
-    selectedCustomer: CustomerEntity?,
-    onDismiss: () -> Unit,
-    onConfirmPayment: (payments: List<PaymentLineDraft>, notes: String) -> Unit
-) {
-    var splitMode by remember { mutableStateOf(false) }
-    var selectedMethod by remember { mutableStateOf(PaymentMethod.CASH) }
-    var singleTenderText by remember { mutableStateOf(PricingCalculator.paiseToRupeesString(grandTotalPaise)) }
-
-    var cashSplitText by remember { mutableStateOf(PricingCalculator.paiseToRupeesString(grandTotalPaise)) }
-    var upiSplitText by remember { mutableStateOf("0") }
-    var cardSplitText by remember { mutableStateOf("0") }
-    var khataSplitText by remember { mutableStateOf("0") }
-    var notesText by remember { mutableStateOf("") }
-
-    val payments: List<PaymentLineDraft> = remember(
-        splitMode, selectedMethod, singleTenderText, cashSplitText, upiSplitText, cardSplitText, khataSplitText
-    ) {
-        if (!splitMode) {
-            val amt = PricingCalculator.rupeesStringToPaise(singleTenderText) ?: 0L
-            listOf(PaymentLineDraft(selectedMethod, amt))
-        } else {
-            listOfNotNull(
-                PricingCalculator.rupeesStringToPaise(cashSplitText)?.takeIf { it > 0L }?.let { PaymentLineDraft(PaymentMethod.CASH, it) },
-                PricingCalculator.rupeesStringToPaise(upiSplitText)?.takeIf { it > 0L }?.let { PaymentLineDraft(PaymentMethod.UPI, it) },
-                PricingCalculator.rupeesStringToPaise(cardSplitText)?.takeIf { it > 0L }?.let { PaymentLineDraft(PaymentMethod.CARD, it) },
-                PricingCalculator.rupeesStringToPaise(khataSplitText)?.takeIf { it > 0L }?.let { PaymentLineDraft(PaymentMethod.KHATA, it) }
-            )
-        }
-    }
-
-    val totalEntered = payments.sumOf { it.amountPaise }
-    val khataUsed = payments.any { it.method == PaymentMethod.KHATA && it.amountPaise > 0L }
-    val cashAmount = payments.filter { it.method == PaymentMethod.CASH }.sumOf { it.amountPaise }
-    val changeDue = minOf((totalEntered - grandTotalPaise).coerceAtLeast(0L), cashAmount)
-    val valid = totalEntered >= grandTotalPaise && (!khataUsed || selectedCustomer != null)
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("Collect Payment", fontWeight = FontWeight.Bold)
-                Text(
-                    text = PricingCalculator.formatInr(grandTotalPaise),
-                    style = MaterialTheme.typography.titleLarge.copy(fontFamily = JetBrainsMono),
-                    color = MaterialTheme.colorScheme.primary
-                )
-            }
-        },
-        text = {
-            Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                if (selectedCustomer != null) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f),
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(Icons.Outlined.Person, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = "${selectedCustomer.name} (Khata: ${PricingCalculator.formatInr(selectedCustomer.khataBalancePaise)})",
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.Medium
-                            )
-                        }
-                    }
-                }
-
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = !splitMode,
-                        onClick = { splitMode = false },
-                        label = { Text("Single Mode") }
-                    )
-                    FilterChip(
-                        selected = splitMode,
-                        onClick = { splitMode = true },
-                        label = { Text("Split Payment") },
-                        modifier = Modifier.testTag("split_payment_chip")
-                    )
-                }
-
-                if (!splitMode) {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        PaymentMethod.entries.forEach { method ->
-                            FilterChip(
-                                selected = selectedMethod == method,
-                                onClick = {
-                                    selectedMethod = method
-                                    singleTenderText = PricingCalculator.paiseToRupeesString(grandTotalPaise)
-                                },
-                                label = { Text(method.label) },
-                                modifier = Modifier.testTag("payment_method_${method.name}")
-                            )
-                        }
-                    }
-
-                    OutlinedTextField(
-                        value = singleTenderText,
-                        onValueChange = { singleTenderText = it },
-                        label = { Text(if (selectedMethod == PaymentMethod.CASH) "Cash Received (₹)" else "${selectedMethod.label} Amount (₹)") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        singleLine = true,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("payment_amount_input")
-                    )
-
-                    if (selectedMethod == PaymentMethod.CASH) {
-                        val quickCash = listOf(10000L, 20000L, 50000L, 100000L, 200000L)
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            OutlinedButton(
-                                onClick = { singleTenderText = PricingCalculator.paiseToRupeesString(grandTotalPaise) }
-                            ) { Text("Exact") }
-                            quickCash.filter { it >= grandTotalPaise }.take(3).forEach { amt ->
-                                OutlinedButton(
-                                    onClick = { singleTenderText = PricingCalculator.paiseToRupeesString(amt) }
-                                ) { Text(PricingCalculator.formatInr(amt)) }
-                            }
-                        }
-                    }
-                } else {
-                    OutlinedTextField(
-                        value = cashSplitText,
-                        onValueChange = { cashSplitText = it },
-                        label = { Text("Cash (₹)") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth().testTag("split_cash_input")
-                    )
-                    OutlinedTextField(
-                        value = upiSplitText,
-                        onValueChange = { upiSplitText = it },
-                        label = { Text("UPI (₹)") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth().testTag("split_upi_input")
-                    )
-                    OutlinedTextField(
-                        value = cardSplitText,
-                        onValueChange = { cardSplitText = it },
-                        label = { Text("Card (₹)") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = khataSplitText,
-                        onValueChange = { khataSplitText = it },
-                        label = { Text("Credit / Khata (₹)") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-
-                if (khataUsed && selectedCustomer == null) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Outlined.Info, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            "Select a customer on the POS cart before billing on Credit / Khata.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error
-                        )
-                    }
-                }
-
-                HorizontalDivider()
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text("Total Entered", style = MaterialTheme.typography.bodyMedium)
-                    Text(
-                        PricingCalculator.formatInr(totalEntered),
-                        style = MaterialTheme.typography.titleSmall.copy(fontFamily = JetBrainsMono),
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-                if (changeDue > 0L) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text("Change Due", color = MaterialTheme.colorScheme.secondary, fontWeight = FontWeight.SemiBold)
-                        Text(
-                            PricingCalculator.formatInr(changeDue),
-                            style = MaterialTheme.typography.titleSmall.copy(fontFamily = JetBrainsMono),
-                            color = MaterialTheme.colorScheme.secondary,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                }
-
-                OutlinedTextField(
-                    value = notesText,
-                    onValueChange = { notesText = it },
-                    label = { Text("Bill Note (Optional)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = { onConfirmPayment(payments, notesText) },
-                enabled = valid,
-                modifier = Modifier.testTag("confirm_complete_bill_button")
-            ) {
-                Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("Complete Bill")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
-        }
-    )
-}
-
+/** Draws a real, scannable QR code for [token] (any text: receipt token, UPI link...). */
 @Composable
 fun QrCodeCanvas(
     token: String,
     sizeDp: Dp = 120.dp,
     modifier: Modifier = Modifier
 ) {
-    val matrix = remember(token) { QrCodeMatrix.generateMatrix(token) }
+    val matrix = remember(token) { runCatching { QrCodeMatrix.generateMatrix(token) }.getOrNull() }
     Box(
         modifier = modifier
             .background(Color.White, RoundedCornerShape(10.dp))
-            .padding(8.dp)
+            .padding(10.dp)
             .size(sizeDp)
     ) {
+        if (matrix == null) return@Box
         Canvas(modifier = Modifier.matchParentSize()) {
-            val cellSize = size.width / matrix.size
+            // Two-module quiet zone inside the white padding keeps phone scanners happy
+            val quiet = 2
+            val cellSize = size.width / (matrix.size + quiet * 2)
             for (r in matrix.indices) {
                 for (c in matrix[r].indices) {
                     if (matrix[r][c]) {
                         drawRect(
-                            color = Color(0xFF111C16),
-                            topLeft = Offset(c * cellSize, r * cellSize),
+                            color = Color.Black,
+                            topLeft = Offset((c + quiet) * cellSize, (r + quiet) * cellSize),
                             size = Size(cellSize + 0.5f, cellSize + 0.5f)
                         )
                     }

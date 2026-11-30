@@ -24,6 +24,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.QrCode
+import androidx.compose.material.icons.filled.AdminPanelSettings
 import androidx.compose.material.icons.filled.Storefront
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Phone
@@ -77,6 +78,7 @@ fun AuthAndOnboardingScreen(
 ) {
     val authLoading by viewModel.authLoading.collectAsStateWithLifecycle()
     val publicTenants by viewModel.publicTenants.collectAsStateWithLifecycle()
+    val adminDefaultPwd by viewModel.adminUsesDefaultPassword.collectAsStateWithLifecycle()
     var selectedTab by remember { mutableIntStateOf(0) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
@@ -181,10 +183,16 @@ fun AuthAndOnboardingScreen(
                 when (selectedTab) {
                     0 -> LoginTab(
                         isLoading = authLoading,
+                        adminDefaultHint = adminDefaultPwd,
                         onLogin = { phone, pwd ->
                             errorMessage = null
                             viewModel.login(phone, pwd) { errorMessage = it }
                         },
+                        onAdminLogin = { phone, pwd ->
+                            errorMessage = null
+                            viewModel.loginPlatformAdmin(phone, pwd) { errorMessage = it }
+                        },
+                        onModeChanged = { errorMessage = null },
                         onLaunchSandbox = {
                             errorMessage = null
                             viewModel.launchMultiTenantDemo { errorMessage = it }
@@ -226,9 +234,13 @@ fun AuthAndOnboardingScreen(
 @Composable
 private fun LoginTab(
     isLoading: Boolean,
+    adminDefaultHint: Boolean,
     onLogin: (String, String) -> Unit,
+    onAdminLogin: (String, String) -> Unit,
+    onModeChanged: () -> Unit,
     onLaunchSandbox: () -> Unit
 ) {
+    var adminMode by remember { mutableStateOf(false) }
     var phone by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
 
@@ -240,57 +252,95 @@ private fun LoginTab(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text("Sign in to your Kirana Store", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                androidx.compose.material3.FilterChip(
+                    selected = !adminMode,
+                    onClick = { adminMode = false; password = ""; onModeChanged() },
+                    label = { Text("Store owner / staff") },
+                    leadingIcon = { Icon(Icons.Default.Storefront, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                    modifier = Modifier.weight(1f).testTag("login_mode_store")
+                )
+                androidx.compose.material3.FilterChip(
+                    selected = adminMode,
+                    onClick = { adminMode = true; password = ""; onModeChanged() },
+                    label = { Text("Platform admin") },
+                    leadingIcon = { Icon(Icons.Default.AdminPanelSettings, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                    modifier = Modifier.weight(1f).testTag("login_mode_admin")
+                )
+            }
+
+            Text(
+                if (adminMode) "Sign in to the admin console" else "Sign in to your store",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                if (adminMode) "For the KiranaHub owner: manage all stores, plans and payments."
+                else "Owners, managers and cashiers sign in with their mobile number.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
             OutlinedTextField(
                 value = phone,
-                onValueChange = { phone = it },
-                label = { Text("Mobile Number") },
+                onValueChange = { phone = it.filter { c -> c.isDigit() }.take(12) },
+                label = { Text("Mobile number") },
                 leadingIcon = { Icon(Icons.Outlined.Phone, contentDescription = null) },
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth().testTag("login_phone_input")
             )
-            OutlinedTextField(
+            com.example.ui.components.PasswordField(
                 value = password,
                 onValueChange = { password = it },
-                label = { Text("Password / Staff PIN") },
-                leadingIcon = { Icon(Icons.Outlined.Lock, contentDescription = null) },
-                visualTransformation = PasswordVisualTransformation(),
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth().testTag("login_password_input")
+                label = if (adminMode) "Admin password" else "Password / staff PIN",
+                modifier = Modifier.testTag("login_password_input")
             )
             Button(
-                onClick = { onLogin(phone, password) },
+                onClick = { if (adminMode) onAdminLogin(phone, password) else onLogin(phone, password) },
                 enabled = !isLoading && phone.isNotBlank() && password.isNotBlank(),
                 modifier = Modifier.fillMaxWidth().height(50.dp).testTag("login_submit_button")
             ) {
                 if (isLoading) {
                     CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
                 } else {
-                    Text("Sign In to POS")
+                    Text(if (adminMode) "Open admin console" else "Sign in")
                 }
             }
 
-            HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+            if (adminMode && adminDefaultHint) {
+                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer)) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("First-time setup", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onTertiaryContainer)
+                        Text(
+                            "Mobile ${com.example.data.repository.KiranaRepository.DEFAULT_ADMIN_PHONE} • Password ${com.example.data.repository.KiranaRepository.DEFAULT_ADMIN_PASSWORD}\nThis hint disappears once you change the password in Account.",
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono),
+                            color = MaterialTheme.colorScheme.onTertiaryContainer
+                        )
+                    }
+                }
+            }
 
-            Text(
-                text = "Multi-Tenant Evaluation Sandbox",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Text(
-                text = "Creates 2 strictly isolated stores (Sharma Kirana Store & Gupta General Store) with loose staples, barcode items, Khata customers & Super Admin access (Phone: 9876543210, PIN: 1234).",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            OutlinedButton(
-                onClick = onLaunchSandbox,
-                enabled = !isLoading,
-                modifier = Modifier.fillMaxWidth().height(48.dp).testTag("launch_demo_sandbox_button")
-            ) {
-                Icon(Icons.Default.Storefront, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text("Open 2-Store Multi-Tenant Sandbox")
+            if (!adminMode) {
+                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                Text(
+                    text = "Try it with sample data",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = "Creates two demo stores (Sharma Kirana Store & Gupta General Store) with loose staples, barcode items and Khata customers. Demo login: 9876543210 / 1234.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedButton(
+                    onClick = onLaunchSandbox,
+                    enabled = !isLoading,
+                    modifier = Modifier.fillMaxWidth().height(48.dp).testTag("launch_demo_sandbox_button")
+                ) {
+                    Icon(Icons.Default.Storefront, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Open demo stores")
+                }
             }
         }
     }

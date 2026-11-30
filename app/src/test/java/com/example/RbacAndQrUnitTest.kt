@@ -37,12 +37,24 @@ class RbacAndQrUnitTest {
         val m2 = QrCodeMatrix.generateMatrix("KH-TOKEN-12345")
         val m3 = QrCodeMatrix.generateMatrix("KH-TOKEN-99999")
 
-        assertEquals(21, m1.size)
+        // Real QR: square, at least version 1 (21x21), size grows with content
+        assertTrue(m1.size >= 21 && m1.all { it.size == m1.size })
         assertTrue(m1.contentDeepEquals(m2))
         assertFalse(m1.contentDeepEquals(m3))
         // Top-left finder corner must be dark
         assertTrue(m1[0][0])
         assertTrue(m1[6][6])
+    }
+
+    @Test
+    fun `upi link carries exact amount and encoded payee`() {
+        val uri = com.example.util.UpiPayment.buildUri("sharma.kirana@okaxis", "Sharma Kirana Store", 12345L, "Bill SH-12", "SH-12")
+        assertEquals(
+            "upi://pay?pa=sharma.kirana%40okaxis&pn=Sharma%20Kirana%20Store&am=123.45&cu=INR&tn=Bill%20SH-12&tr=SH-12",
+            uri
+        )
+        assertTrue(com.example.util.UpiPayment.isValidVpa("9876543210@paytm"))
+        assertFalse(com.example.util.UpiPayment.isValidVpa("not-a-vpa"))
     }
 
     @Test

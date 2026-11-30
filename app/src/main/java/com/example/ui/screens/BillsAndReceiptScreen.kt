@@ -321,6 +321,27 @@ fun BillReceiptScreen(
                     if (details.bill.changeDuePaise > 0L) {
                         ReceiptSummaryLine("Change Returned", PricingCalculator.formatInr(details.bill.changeDuePaise))
                     }
+                    val duePaise = details.payments.filter { it.method == com.example.domain.PaymentMethod.KHATA }.sumOf { it.amountPaise }
+                    if (duePaise > 0L && details.bill.status == com.example.domain.BillStatus.COMPLETED &&
+                        com.example.util.UpiPayment.isValidVpa(tenant.upiId)
+                    ) {
+                        Spacer(Modifier.height(8.dp))
+                        Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text("Pay pending ${PricingCalculator.formatInr(duePaise)} by UPI", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                            Spacer(Modifier.height(6.dp))
+                            QrCodeCanvas(
+                                token = com.example.util.UpiPayment.buildUri(
+                                    tenant.upiId, tenant.name, duePaise, "Khata ${details.bill.billNumber}", details.bill.billNumber
+                                ),
+                                sizeDp = 160.dp
+                            )
+                            Text(
+                                "After it is paid, record it under Customers → Khata.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
 
                     Spacer(Modifier.height(8.dp))
 
@@ -331,7 +352,7 @@ fun BillReceiptScreen(
                         QrCodeCanvas(token = details.bill.receiptToken, sizeDp = 110.dp)
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            "Token: ${details.bill.receiptToken}",
+                            "Scan to verify • Token: ${details.bill.receiptToken}",
                             style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMono),
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

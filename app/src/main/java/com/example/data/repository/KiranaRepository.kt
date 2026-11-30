@@ -27,12 +27,18 @@ import com.example.domain.SubscriptionStatus
 import com.example.domain.SyncStatus
 import com.example.domain.UnitType
 import com.example.domain.UserRole
+import com.example.data.local.TenantUsageStats
+import com.example.domain.SubscriptionRules
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.firstOrNull
 import java.math.BigDecimal
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.UUID
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.PBEKeySpec
 
 data class TenantContext(
     val user: UserEntity,
@@ -140,13 +146,17 @@ class KiranaRepository(private val dao: KiranaDao) {
         invoicePrefix: String
     ): Result<TenantContext> = runCatching {
         ensurePlatformPlansSeeded()
-        val cleanPhone = phone.trim()
         require(fullName.isNotBlank()) { "Full name is required" }
-        require(cleanPhone.length >= 10) { "Enter a valid 10-digit mobile number" }
+        val cleanPhone = normalizePhone(phone)
         require(password.length >= 4) { "Password / PIN must be at least 4 characters" }
         require(storeName.isNotBlank()) { "Store name is required" }
+        val cleanGstin = gstin.trim().uppercase()
+        require(cleanGstin.isEmpty() || GSTIN_REGEX.matches(cleanGstin)) { "GSTIN must be 15 characters, e.g. 08AABCS1429B1Z5" }
+        val cleanPin = pinCode.trim()
+        require(cleanPin.isEmpty() || (cleanPin.length == 6 && cleanPin.all { it.isDigit() })) { "PIN code must be 6 digits" }
 
         val existingUser = dao.getUserByPhone(cleanPhone)
+        require(existingUser?.isSuperAdmin != true) { "This mobile number is reserved for the platform admin" }
         val user = if (existingUser != null) {
             require(verifyPassword(password, existingUser.passwordHash)) {
                 "Account already exists for this phone number with a different password"
@@ -172,12 +182,12 @@ class KiranaRepository(private val dao: KiranaDao) {
             name = storeName.trim(),
             ownerName = fullName.trim(),
             phone = cleanPhone,
-            address = address.trim().ifBlank { "Main Market" },
-            city = city.trim().ifBlank { "Jaipur" },
-            state = state.trim().ifBlank { "Rajasthan" },
-            pinCode = pinCode.trim().ifBlank { "302001" },
+            address = address.trim(),
+            city = city.trim(),
+            state = state.trim(),
+            pinCode = cleanPin,
             businessType = businessType.ifBlank { "Kirana & General Store" },
-            gstin = gstin.trim().uppercase(),
+            gstin = cleanGstin,
             invoicePrefix = cleanPrefix,
             subscriptionPlanId = "plan_trial",
             subscriptionStatus = SubscriptionStatus.TRIAL
@@ -195,13 +205,211 @@ class KiranaRepository(private val dao: KiranaDao) {
 
     suspend fun login(phone: String, password: String): Result<Pair<UserEntity, List<TenantEntity>>> = runCatching {
         ensurePlatformPlansSeeded()
-        val user = dao.getUserByPhone(phone.trim())
-            ?: throw IllegalArgumentException("No account found for mobile number ${phone.trim()}")
-        require(verifyPassword(password, user.passwordHash)) { "Incorrect password" }
+        val cleanPhone = normalizePhone(phone)
+        val user = dao.getUserByPhone(cleanPhone)
+        // Same message for unknown number and wrong password, so the form doesn't reveal which numbers are registered
+        if (user == null || !verifyPassword(password, user.passwordHash)) {
+            throw IllegalArgumentException("Incorrect mobile number or password")
+        }
         val memberships = dao.getActiveMembershipListFallback(user.id)
-        if (memberships.isEmpty()) throw IllegalStateException("No active store memberships found")
+        if (memberships.isEmpty()) {
+            if (user.isSuperAdmin) throw IllegalStateException("This is a platform admin account. Use Admin Login.")
+            throw IllegalStateException("Your staff access has been deactivated. Contact the store owner.")
+        }
+        upgradeLegacyHashIfNeeded(user, password)
         val stores = memberships.mapNotNull { dao.getTenantById(it.tenantId) }
         user to stores
+    }
+
+    // --- Platform Admin (app owner) ---
+
+    /** Creates the platform admin on first launch so the console is reachable on a fresh install. */
+    suspend fun ensurePlatformAdminSeeded() {
+        dao.demoteSuperAdminByPhone(DEMO_OWNER_PHONE)
+        if (dao.getFirstSuperAdmin() != null) return
+        if (dao.getUserByPhone(DEFAULT_ADMIN_PHONE) != null) return
+        dao.insertUser(
+            UserEntity(
+                id = UUID.randomUUID().toString(),
+                fullName = "Platform Admin",
+                phone = DEFAULT_ADMIN_PHONE,
+                email = "",
+                passwordHash = hashPassword(DEFAULT_ADMIN_PASSWORD),
+                isSuperAdmin = true
+            )
+        )
+    }
+
+    suspend fun isAdminUsingDefaultPassword(): Boolean {
+        val admin = dao.getFirstSuperAdmin() ?: return false
+        return admin.phone == DEFAULT_ADMIN_PHONE && verifyPassword(DEFAULT_ADMIN_PASSWORD, admin.passwordHash)
+    }
+
+    suspend fun loginPlatformAdmin(phone: String, password: String): Result<UserEntity> = runCatching {
+        ensurePlatformAdminSeeded()
+        val cleanPhone = normalizePhone(phone)
+        val user = dao.getUserByPhone(cleanPhone)
+        if (user == null || !user.isSuperAdmin || !verifyPassword(password, user.passwordHash)) {
+            throw IllegalArgumentException("Invalid admin credentials")
+        }
+        upgradeLegacyHashIfNeeded(user, password)
+        user
+    }
+
+    suspend fun getAdminUser(userId: String): UserEntity? =
+        dao.getUserById(userId)?.takeIf { it.isSuperAdmin }
+
+    suspend fun changeOwnPassword(userId: String, currentPassword: String, newPassword: String): Result<Unit> = runCatching {
+        val user = dao.getUserById(userId) ?: throw IllegalStateException("Account not found")
+        require(verifyPassword(currentPassword, user.passwordHash)) { "Current password is incorrect" }
+        validatePassword(newPassword)
+        require(newPassword != currentPassword) { "New password must be different from the current one" }
+        dao.updateUserPassword(user.id, hashPassword(newPassword))
+    }
+
+    suspend fun updateOwnProfile(userId: String, fullName: String, email: String): Result<Unit> = runCatching {
+        require(fullName.isNotBlank()) { "Name is required" }
+        dao.updateUserProfile(userId, fullName.trim(), email.trim())
+    }
+
+    fun observeTenantUsageStats(actor: UserEntity): Flow<List<TenantUsageStats>> {
+        require(actor.isSuperAdmin) { "Super Admin privileges required" }
+        return dao.observeTenantUsageStats()
+    }
+
+    fun observeAuditLogsForTenantAdmin(actor: UserEntity, tenantId: String): Flow<List<AuditLogEntity>> {
+        require(actor.isSuperAdmin) { "Super Admin privileges required" }
+        return dao.observeAuditLogsForTenantAdmin(tenantId)
+    }
+
+    suspend fun getTenantOwner(actor: UserEntity, tenantId: String): UserEntity? {
+        require(actor.isSuperAdmin) { "Super Admin privileges required" }
+        return dao.getOwnerForTenant(tenantId)
+    }
+
+    suspend fun adminAssignPlan(
+        actor: UserEntity,
+        tenantId: String,
+        planId: String,
+        periodDays: Int
+    ): Result<Unit> = runCatching {
+        require(actor.isSuperAdmin) { "Super Admin privileges required" }
+        require(periodDays in 1..3650) { "Period must be between 1 and 3650 days" }
+        val tenant = dao.getTenantById(tenantId) ?: throw IllegalArgumentException("Store not found")
+        val plan = dao.getSubscriptionPlanById(planId) ?: throw IllegalArgumentException("Plan not found")
+        val now = System.currentTimeMillis()
+        val isTrial = plan.code == "TRIAL"
+        val end = now + periodDays * SubscriptionRules.DAY_MS
+        dao.updateTenant(
+            tenant.copy(
+                subscriptionPlanId = plan.id,
+                subscriptionStatus = if (isTrial) SubscriptionStatus.TRIAL else SubscriptionStatus.ACTIVE,
+                currentPeriodEndsAt = end,
+                trialEndsAt = if (isTrial) end else tenant.trialEndsAt,
+                updatedAt = now
+            )
+        )
+        logAdminAction(actor, tenantId, "ADMIN_PLAN_ASSIGNED", "SUBSCRIPTION", plan.id,
+            "${tenant.name}: assigned ${plan.name} for $periodDays days")
+    }
+
+    suspend fun adminExtendSubscription(actor: UserEntity, tenantId: String, days: Int): Result<Unit> = runCatching {
+        require(actor.isSuperAdmin) { "Super Admin privileges required" }
+        require(days in 1..3650) { "Days must be between 1 and 3650" }
+        val tenant = dao.getTenantById(tenantId) ?: throw IllegalArgumentException("Store not found")
+        val now = System.currentTimeMillis()
+        val base = maxOf(now, tenant.currentPeriodEndsAt)
+        val status = when (tenant.subscriptionStatus) {
+            SubscriptionStatus.TRIAL -> SubscriptionStatus.TRIAL
+            else -> SubscriptionStatus.ACTIVE
+        }
+        dao.updateTenant(
+            tenant.copy(
+                currentPeriodEndsAt = base + days * SubscriptionRules.DAY_MS,
+                subscriptionStatus = status,
+                updatedAt = now
+            )
+        )
+        logAdminAction(actor, tenantId, "ADMIN_SUBSCRIPTION_EXTENDED", "SUBSCRIPTION", tenantId,
+            "${tenant.name}: extended by $days days")
+    }
+
+    suspend fun adminCancelSubscription(actor: UserEntity, tenantId: String): Result<Unit> = runCatching {
+        require(actor.isSuperAdmin) { "Super Admin privileges required" }
+        val tenant = dao.getTenantById(tenantId) ?: throw IllegalArgumentException("Store not found")
+        dao.updateTenant(tenant.copy(subscriptionStatus = SubscriptionStatus.CANCELLED, updatedAt = System.currentTimeMillis()))
+        logAdminAction(actor, tenantId, "ADMIN_SUBSCRIPTION_CANCELLED", "SUBSCRIPTION", tenantId,
+            "${tenant.name}: subscription cancelled")
+    }
+
+    suspend fun adminResetOwnerPassword(actor: UserEntity, tenantId: String, newPassword: String): Result<Unit> = runCatching {
+        require(actor.isSuperAdmin) { "Super Admin privileges required" }
+        validatePassword(newPassword)
+        val owner = dao.getOwnerForTenant(tenantId) ?: throw IllegalStateException("Store owner not found")
+        require(!owner.isSuperAdmin) { "Cannot reset another admin's password" }
+        dao.updateUserPassword(owner.id, hashPassword(newPassword))
+        logAdminAction(actor, tenantId, "ADMIN_OWNER_PASSWORD_RESET", "USER", owner.id,
+            "Password reset for ${owner.fullName} (${owner.phone})")
+    }
+
+    /** Admin onboards a shop on the owner's behalf. The owner logs in with the phone and password given here. */
+    suspend fun adminCreateStore(
+        actor: UserEntity,
+        ownerName: String,
+        ownerPhone: String,
+        ownerPassword: String,
+        storeName: String,
+        city: String,
+        state: String,
+        planId: String,
+        periodDays: Int,
+        loadStarterCatalog: Boolean
+    ): Result<TenantEntity> = runCatching {
+        require(actor.isSuperAdmin) { "Super Admin privileges required" }
+        validatePassword(ownerPassword)
+        val cleanPhone = normalizePhone(ownerPhone)
+        require(dao.getUserByPhone(cleanPhone) == null) { "An account already exists for $cleanPhone" }
+        val ctx = registerOwnerAndStore(
+            fullName = ownerName,
+            phone = cleanPhone,
+            email = "",
+            password = ownerPassword,
+            storeName = storeName,
+            address = "",
+            city = city,
+            state = state,
+            pinCode = "",
+            businessType = "Kirana & General Store",
+            gstin = "",
+            invoicePrefix = ""
+        ).getOrThrow()
+        if (loadStarterCatalog) populateStarterKiranaCatalog(ctx)
+        adminAssignPlan(actor, ctx.tenant.id, planId, periodDays).getOrThrow()
+        logAdminAction(actor, ctx.tenant.id, "ADMIN_STORE_CREATED", "TENANT", ctx.tenant.id,
+            "Onboarded ${ctx.tenant.name} for ${ctx.user.fullName} (${ctx.user.phone})")
+        dao.getTenantById(ctx.tenant.id) ?: ctx.tenant
+    }
+
+    private suspend fun logAdminAction(
+        actor: UserEntity,
+        tenantId: String,
+        action: String,
+        entityType: String,
+        entityId: String,
+        details: String
+    ) {
+        dao.insertAuditLog(
+            AuditLogEntity(
+                id = UUID.randomUUID().toString(),
+                tenantId = tenantId,
+                actorUserId = actor.id,
+                actorName = actor.fullName,
+                action = action,
+                entityType = entityType,
+                entityId = entityId,
+                details = details
+            )
+        )
     }
 
     suspend fun resolveTenantContext(userId: String, tenantId: String): TenantContext? {
@@ -228,6 +436,7 @@ class KiranaRepository(private val dao: KiranaDao) {
     fun observeStaffForTenant(tenantId: String): Flow<List<StaffMemberSummary>> = dao.observeStaffForTenant(tenantId)
     fun observeTenantAuditLogs(tenantId: String): Flow<List<AuditLogEntity>> = dao.observeTenantAuditLogs(tenantId)
     fun observeSubscriptionPlans(): Flow<List<SubscriptionPlanEntity>> = dao.observeSubscriptionPlans()
+    fun observeAllSubscriptionPlans(): Flow<List<SubscriptionPlanEntity>> = dao.observeAllSubscriptionPlans()
 
     // Public Customer View (strictly public catalog & token-authorized receipt)
     fun observePublicTenants(): Flow<List<TenantEntity>> = dao.observePublicTenants()
@@ -268,14 +477,37 @@ class KiranaRepository(private val dao: KiranaDao) {
 
     suspend fun updateSubscriptionPlanConfig(actor: UserEntity, plan: SubscriptionPlanEntity): Result<Unit> = runCatching {
         require(actor.isSuperAdmin) { "Super Admin privileges required" }
+        require(plan.name.isNotBlank()) { "Plan name is required" }
+        require(plan.monthlyPricePaise >= 0 && plan.yearlyPricePaise >= 0) { "Prices cannot be negative" }
+        require(plan.maxStaff >= 1) { "Plan must allow at least 1 team member" }
+        require(plan.maxProducts >= 1) { "Plan must allow at least 1 product" }
+        require(plan.code != "TRIAL" || plan.isActive) { "The free trial plan cannot be deactivated" }
         dao.updateSubscriptionPlan(plan)
+        logAdminAction(actor, "platform", "ADMIN_PLAN_UPDATED", "PLAN", plan.id,
+            "${plan.name}: ${PricingCalculator.formatInr(plan.monthlyPricePaise)}/mo, ${plan.maxStaff} staff, ${plan.maxProducts} SKUs")
     }
 
     // --- Store Settings & Subscription ---
     suspend fun updateStoreSettings(ctx: TenantContext, updated: TenantEntity): Result<Unit> = runCatching {
         ctx.requirePermission(Permission.MANAGE_STORE_SETTINGS)
         require(updated.id == ctx.tenant.id) { "Tenant mismatch" }
-        dao.updateTenant(updated.copy(updatedAt = System.currentTimeMillis()))
+        require(updated.upiId.isBlank() || com.example.util.UpiPayment.isValidVpa(updated.upiId)) {
+            "Enter a valid UPI ID, e.g. yourname@okaxis or 9876543210@paytm"
+        }
+        // Subscription and suspension are controlled by the platform admin, never by store settings
+        val current = dao.getTenantById(ctx.tenant.id) ?: throw IllegalStateException("Store not found")
+        dao.updateTenant(
+            updated.copy(
+                upiId = updated.upiId.trim(),
+                subscriptionPlanId = current.subscriptionPlanId,
+                subscriptionStatus = current.subscriptionStatus,
+                trialEndsAt = current.trialEndsAt,
+                currentPeriodEndsAt = current.currentPeriodEndsAt,
+                isSuspended = current.isSuspended,
+                nextBillSequence = current.nextBillSequence,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
         dao.insertAuditLog(
             AuditLogEntity(
                 id = UUID.randomUUID().toString(),
@@ -290,36 +522,47 @@ class KiranaRepository(private val dao: KiranaDao) {
         )
     }
 
-    suspend fun changeSubscriptionPlan(
+    /**
+     * Store owners request a plan; the platform admin approves it after payment is received.
+     * entityId carries "planId:periodDays" so the admin can approve in one tap.
+     */
+    suspend fun requestPlanChange(
         ctx: TenantContext,
         planId: String,
         annualBilling: Boolean
     ): Result<Unit> = runCatching {
         ctx.requirePermission(Permission.MANAGE_SUBSCRIPTION)
         val plan = dao.getSubscriptionPlanById(planId) ?: throw IllegalArgumentException("Plan not found")
-        val now = System.currentTimeMillis()
-        val periodDays = if (plan.code == "TRIAL") plan.trialDays.toLong() else if (annualBilling) 365L else 30L
-        val status = if (plan.code == "TRIAL") SubscriptionStatus.TRIAL else SubscriptionStatus.ACTIVE
-        dao.updateTenant(
-            ctx.tenant.copy(
-                subscriptionPlanId = plan.id,
-                subscriptionStatus = status,
-                currentPeriodEndsAt = now + periodDays * 86_400_000L,
-                updatedAt = now
-            )
-        )
+        require(plan.code != "TRIAL") { "The free trial cannot be requested again" }
+        val days = if (annualBilling) 365 else 30
+        val price = if (annualBilling) plan.yearlyPricePaise else plan.monthlyPricePaise
         dao.insertAuditLog(
             AuditLogEntity(
                 id = UUID.randomUUID().toString(),
                 tenantId = ctx.tenant.id,
                 actorUserId = ctx.user.id,
                 actorName = ctx.user.fullName,
-                action = "SUBSCRIPTION_CHANGED",
-                entityType = "SUBSCRIPTION",
-                entityId = plan.id,
-                details = "Switched to ${plan.name} (${if (annualBilling) "Annual" else "Monthly"})"
+                action = PLAN_REQUEST_ACTION,
+                entityType = "SUBSCRIPTION_REQUEST",
+                entityId = "${plan.id}:$days",
+                details = "${ctx.tenant.name} requested ${plan.name} (${if (annualBilling) "Yearly" else "Monthly"}, ${PricingCalculator.formatInr(price)})"
             )
         )
+    }
+
+    fun observePendingPlanRequests(): Flow<List<AuditLogEntity>> = dao.observePendingPlanRequests()
+    fun observePendingPlanRequestsForTenant(tenantId: String): Flow<List<AuditLogEntity>> =
+        dao.observePendingPlanRequestsForTenant(tenantId)
+
+    suspend fun adminRejectPlanRequest(actor: UserEntity, request: AuditLogEntity): Result<Unit> = runCatching {
+        require(actor.isSuperAdmin) { "Super Admin privileges required" }
+        logAdminAction(actor, request.tenantId, "ADMIN_PLAN_REQUEST_REJECTED", "SUBSCRIPTION_REQUEST", request.id,
+            "Rejected: ${request.details}")
+    }
+
+    suspend fun adminApprovePlanRequest(actor: UserEntity, request: AuditLogEntity): Result<Unit> = runCatching {
+        val (planId, days) = request.entityId.split(":").let { it[0] to (it.getOrNull(1)?.toIntOrNull() ?: 30) }
+        adminAssignPlan(actor, request.tenantId, planId, days).getOrThrow()
     }
 
     // --- Staff Management ---
@@ -332,11 +575,17 @@ class KiranaRepository(private val dao: KiranaDao) {
     ): Result<Unit> = runCatching {
         ctx.requirePermission(Permission.MANAGE_STAFF)
         require(fullName.isNotBlank()) { "Staff name is required" }
-        require(phone.trim().length >= 10) { "Valid 10-digit phone required" }
+        val cleanPhone = normalizePhone(phone)
         require(password.length >= 4) { "PIN/Password must be at least 4 characters" }
+        val plan = dao.getSubscriptionPlanById(ctx.tenant.subscriptionPlanId)
+        if (plan != null) {
+            require(dao.countActiveMembers(ctx.tenant.id) < plan.maxStaff) {
+                "Your ${plan.name} plan allows ${plan.maxStaff} team members. Upgrade your plan to add more."
+            }
+        }
 
-        val cleanPhone = phone.trim()
         val existingUser = dao.getUserByPhone(cleanPhone)
+        require(existingUser?.isSuperAdmin != true) { "This mobile number cannot be added as staff" }
         val staffUser = existingUser ?: UserEntity(
             id = UUID.randomUUID().toString(),
             fullName = fullName.trim(),
@@ -377,8 +626,34 @@ class KiranaRepository(private val dao: KiranaDao) {
         isActive: Boolean
     ): Result<Unit> = runCatching {
         ctx.requirePermission(Permission.MANAGE_STAFF)
+        val target = dao.observeStaffForTenant(ctx.tenant.id).firstOrNull().orEmpty()
+            .firstOrNull { it.membershipId == membershipId }
+            ?: throw IllegalArgumentException("Staff membership not found in active store")
+        require(target.userId != ctx.user.id) { "You cannot change your own role or access" }
+        require(target.role != UserRole.OWNER) { "The store owner's access cannot be changed here" }
+        require(role != UserRole.OWNER) { "Only one owner is allowed per store" }
+        if (isActive && !target.isActive) {
+            val plan = dao.getSubscriptionPlanById(ctx.tenant.subscriptionPlanId)
+            if (plan != null) {
+                require(dao.countActiveMembers(ctx.tenant.id) < plan.maxStaff) {
+                    "Your ${plan.name} plan allows ${plan.maxStaff} team members"
+                }
+            }
+        }
         val updated = dao.updateMembershipRoleAndStatus(ctx.tenant.id, membershipId, role, isActive)
         require(updated > 0) { "Staff membership not found in active store" }
+        dao.insertAuditLog(
+            AuditLogEntity(
+                id = UUID.randomUUID().toString(),
+                tenantId = ctx.tenant.id,
+                actorUserId = ctx.user.id,
+                actorName = ctx.user.fullName,
+                action = "STAFF_UPDATED",
+                entityType = "USER",
+                entityId = target.userId,
+                details = "${target.fullName}: ${role.label}, ${if (isActive) "active" else "deactivated"}"
+            )
+        )
     }
 
     // --- Categories & Products ---
@@ -437,6 +712,12 @@ class KiranaRepository(private val dao: KiranaDao) {
 
         val now = System.currentTimeMillis()
         if (existingId == null) {
+            val plan = dao.getSubscriptionPlanById(ctx.tenant.subscriptionPlanId)
+            if (plan != null) {
+                require(dao.countActiveProducts(ctx.tenant.id) < plan.maxProducts) {
+                    "Your ${plan.name} plan allows ${plan.maxProducts} products. Upgrade to add more."
+                }
+            }
             val product = ProductEntity(
                 id = UUID.randomUUID().toString(),
                 tenantId = ctx.tenant.id,
@@ -643,6 +924,9 @@ class KiranaRepository(private val dao: KiranaDao) {
         ctx.requirePermission(Permission.CREATE_BILL)
         require(lines.isNotEmpty()) { "Add at least one item to complete the bill" }
         require(!ctx.tenant.isSuspended) { "Store access is suspended. Contact platform support." }
+        require(SubscriptionRules.canBill(ctx.tenant)) {
+            "Your subscription has expired. Renew your plan to continue billing."
+        }
 
         val billItems = lines.map { line ->
             val calc = PricingCalculator.calculateLine(
@@ -819,7 +1103,7 @@ class KiranaRepository(private val dao: KiranaDao) {
             phone = ownerPhone,
             email = "rajesh@sharmakirana.in",
             passwordHash = hashPassword("1234"),
-            isSuperAdmin = true
+            isSuperAdmin = false
         )
         dao.insertUser(owner)
 
@@ -1122,13 +1406,71 @@ class KiranaRepository(private val dao: KiranaDao) {
         )
     )
 
-    private fun hashPassword(raw: String): String {
+    /** PBKDF2 with a per-user random salt. Format: pbkdf2$iterations$saltHex$hashHex */
+    private suspend fun hashPassword(raw: String): String = withContext(Dispatchers.Default) {
+        val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        listOf("pbkdf2", PBKDF2_ITERATIONS.toString(), salt.toHex(), pbkdf2(raw, salt, PBKDF2_ITERATIONS).toHex())
+            .joinToString(HASH_SEPARATOR)
+    }
+
+    private suspend fun verifyPassword(raw: String, stored: String): Boolean = withContext(Dispatchers.Default) {
+        if (stored.startsWith("pbkdf2" + HASH_SEPARATOR)) {
+            val parts = stored.split(HASH_SEPARATOR)
+            if (parts.size != 4) return@withContext false
+            val iterations = parts[1].toIntOrNull() ?: return@withContext false
+            val salt = parts[2].hexToBytes()
+            val expected = parts[3].hexToBytes()
+            MessageDigest.isEqual(pbkdf2(raw, salt, iterations), expected)
+        } else {
+            // Accounts created before the PBKDF2 upgrade
+            MessageDigest.isEqual(legacyHash(raw).toByteArray(), stored.toByteArray())
+        }
+    }
+
+    /** Re-hash legacy passwords with PBKDF2 after a successful login. */
+    private suspend fun upgradeLegacyHashIfNeeded(user: UserEntity, raw: String) {
+        if (!user.passwordHash.startsWith("pbkdf2" + HASH_SEPARATOR)) {
+            dao.updateUserPassword(user.id, hashPassword(raw))
+        }
+    }
+
+    private fun pbkdf2(raw: String, salt: ByteArray, iterations: Int): ByteArray {
+        val spec = PBEKeySpec(raw.toCharArray(), salt, iterations, 256)
+        return try {
+            SecretKeyFactory.getInstance("PBKDF2WithHmacSHA1").generateSecret(spec).encoded
+        } finally {
+            spec.clearPassword()
+        }
+    }
+
+    private fun legacyHash(raw: String): String {
         val digest = MessageDigest.getInstance("SHA-256")
-        val bytes = digest.digest(("kiranahub_salt_v1:$raw").toByteArray(Charsets.UTF_8))
+        val bytes = digest.digest(("kiranahub_salt_v1:" + raw).toByteArray(Charsets.UTF_8))
         return bytes.joinToString("") { "%02x".format(it) }
     }
 
-    private fun verifyPassword(raw: String, hash: String): Boolean = hashPassword(raw) == hash
+    companion object {
+        private const val PBKDF2_ITERATIONS = 40_000
+        const val PLAN_REQUEST_ACTION = "PLAN_UPGRADE_REQUESTED"
+        private val GSTIN_REGEX = Regex("^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$")
+        private const val HASH_SEPARATOR = "\u0024"
+
+        /** First-run platform admin credentials. The console asks the admin to change them. */
+        const val DEFAULT_ADMIN_PHONE = "9999999999"
+        const val DEFAULT_ADMIN_PASSWORD = "Admin@123"
+        private const val DEMO_OWNER_PHONE = "9876543210"
+
+        fun validatePassword(password: String) {
+            require(password.length >= 6) { "Password must be at least 6 characters" }
+        }
+
+        fun normalizePhone(phone: String): String {
+            val digits = phone.filter { it.isDigit() }
+            val local = if (digits.length == 12 && digits.startsWith("91")) digits.drop(2) else digits
+            require(local.length == 10) { "Enter a valid 10-digit mobile number" }
+            return local
+        }
+    }
 }
 
 // Helper extensions on KiranaDao for suspend snapshots
@@ -1142,3 +1484,8 @@ private suspend fun KiranaDao.getOfflineBillsSnapshot(tenantId: String): List<Bi
         it.syncStatus == SyncStatus.OFFLINE || it.syncStatus == SyncStatus.PENDING_SYNC || it.syncStatus == SyncStatus.SYNC_FAILED
     }
 }
+
+private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }
+
+private fun String.hexToBytes(): ByteArray =
+    ByteArray(length / 2) { i -> substring(i * 2, i * 2 + 2).toInt(16).toByte() }

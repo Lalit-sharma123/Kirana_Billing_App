@@ -1,46 +1,50 @@
 package com.example.util
 
-import java.security.MessageDigest
+import com.google.zxing.EncodeHintType
+import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
+import com.google.zxing.qrcode.encoder.Encoder
 
 object QrCodeMatrix {
     /**
-     * Generates a deterministic 21x21 QR-style verification matrix with finder patterns
-     * derived from the non-guessable receiptToken.
+     * Encodes [content] as a real, scannable QR code (ISO 18004) and returns its modules
+     * (true = dark), without the quiet zone. Callers draw a white margin around it.
      */
-    fun generateMatrix(token: String, size: Int = 21): Array<BooleanArray> {
-        val matrix = Array(size) { BooleanArray(size) }
-
-        fun drawFinder(rowOffset: Int, colOffset: Int) {
-            for (r in 0..6) {
-                for (c in 0..6) {
-                    val isBorder = r == 0 || r == 6 || c == 0 || c == 6
-                    val isCore = r in 2..4 && c in 2..4
-                    matrix[rowOffset + r][colOffset + c] = isBorder || isCore
-                }
-            }
-        }
-
-        drawFinder(0, 0)
-        drawFinder(0, size - 7)
-        drawFinder(size - 7, 0)
-
-        val hashBytes = MessageDigest.getInstance("SHA-256")
-            .digest(token.toByteArray(Charsets.UTF_8))
-
-        var bitIdx = 0
-        for (r in 0 until size) {
-            for (c in 0 until size) {
-                val inTopLeft = r < 8 && c < 8
-                val inTopRight = r < 8 && c >= size - 8
-                val inBottomLeft = r >= size - 8 && c < 8
-                if (!inTopLeft && !inTopRight && !inBottomLeft) {
-                    val byteVal = hashBytes[(bitIdx / 8) % hashBytes.size].toInt()
-                    val bit = (byteVal shr (bitIdx % 8)) and 1
-                    matrix[r][c] = bit == 1
-                    bitIdx++
-                }
-            }
-        }
-        return matrix
+    fun generateMatrix(content: String): Array<BooleanArray> {
+        val hints = mapOf(EncodeHintType.CHARACTER_SET to "UTF-8")
+        val qr = Encoder.encode(content, ErrorCorrectionLevel.M, hints)
+        val m = qr.matrix
+        return Array(m.height) { r -> BooleanArray(m.width) { c -> m.get(c, r).toInt() == 1 } }
     }
+}
+
+/**
+ * Builds a UPI deep link (NPCI "upi://pay" spec) that any UPI app (GPay, PhonePe, Paytm, BHIM)
+ * opens with the payee and the exact amount pre-filled.
+ */
+object UpiPayment {
+    private val VPA_REGEX = Regex("^[A-Za-z0-9.\\-_]{2,256}@[A-Za-z][A-Za-z0-9]{1,64}$")
+
+    fun isValidVpa(vpa: String): Boolean = VPA_REGEX.matches(vpa.trim())
+
+    fun buildUri(
+        vpa: String,
+        payeeName: String,
+        amountPaise: Long,
+        note: String,
+        transactionRef: String? = null
+    ): String {
+        val amount = java.math.BigDecimal.valueOf(amountPaise).movePointLeft(2).setScale(2).toPlainString()
+        val params = buildList {
+            add("pa" to vpa.trim())
+            add("pn" to payeeName.trim().take(50))
+            add("am" to amount)
+            add("cu" to "INR")
+            add("tn" to note.take(80))
+            if (!transactionRef.isNullOrBlank()) add("tr" to transactionRef.take(35))
+        }
+        return "upi://pay?" + params.joinToString("&") { (k, v) -> "$k=${encode(v)}" }
+    }
+
+    private fun encode(v: String): String =
+        java.net.URLEncoder.encode(v, "UTF-8").replace("+", "%20")
 }

@@ -24,6 +24,9 @@ interface KiranaDao {
     @Query("SELECT * FROM subscription_plans WHERE isActive = 1 ORDER BY monthlyPricePaise ASC")
     fun observeSubscriptionPlans(): Flow<List<SubscriptionPlanEntity>>
 
+    @Query("SELECT * FROM subscription_plans ORDER BY monthlyPricePaise ASC")
+    fun observeAllSubscriptionPlans(): Flow<List<SubscriptionPlanEntity>>
+
     @Query("SELECT * FROM subscription_plans WHERE id = :planId LIMIT 1")
     suspend fun getSubscriptionPlanById(planId: String): SubscriptionPlanEntity?
 
@@ -222,6 +225,84 @@ interface KiranaDao {
 
     @Query("SELECT COALESCE(SUM(grandTotalPaise), 0) FROM bills WHERE status = 'COMPLETED'")
     fun observeGlobalGmvPaise(): Flow<Long>
+
+    // --- Platform Admin & Plan Limits ---
+    @Query("SELECT * FROM users WHERE isSuperAdmin = 1 ORDER BY createdAt ASC LIMIT 1")
+    suspend fun getFirstSuperAdmin(): UserEntity?
+
+    /** Older builds flagged the demo store owner as super admin; the platform admin is now a separate account. */
+    @Query("UPDATE users SET isSuperAdmin = 0 WHERE phone = :phone AND isSuperAdmin = 1")
+    suspend fun demoteSuperAdminByPhone(phone: String): Int
+
+    @Query("UPDATE users SET passwordHash = :passwordHash WHERE id = :userId")
+    suspend fun updateUserPassword(userId: String, passwordHash: String): Int
+
+    @Query("UPDATE users SET fullName = :fullName, email = :email WHERE id = :userId")
+    suspend fun updateUserProfile(userId: String, fullName: String, email: String): Int
+
+    @Query("SELECT COUNT(*) FROM products WHERE tenantId = :tenantId AND isActive = 1")
+    suspend fun countActiveProducts(tenantId: String): Int
+
+    @Query("SELECT COUNT(*) FROM tenant_memberships WHERE tenantId = :tenantId AND isActive = 1")
+    suspend fun countActiveMembers(tenantId: String): Int
+
+    @Query(
+        """
+        SELECT u.* FROM users u
+        INNER JOIN tenant_memberships m ON m.userId = u.id
+        WHERE m.tenantId = :tenantId AND m.role = 'OWNER'
+        ORDER BY m.createdAt ASC LIMIT 1
+        """
+    )
+    suspend fun getOwnerForTenant(tenantId: String): UserEntity?
+
+    @Query(
+        """
+        SELECT t.id AS tenantId,
+            (SELECT COUNT(*) FROM products p WHERE p.tenantId = t.id AND p.isActive = 1) AS productCount,
+            (SELECT COUNT(*) FROM bills b WHERE b.tenantId = t.id AND b.status = 'COMPLETED') AS billCount,
+            (SELECT COALESCE(SUM(b.grandTotalPaise), 0) FROM bills b WHERE b.tenantId = t.id AND b.status = 'COMPLETED') AS gmvPaise,
+            (SELECT COUNT(*) FROM tenant_memberships m WHERE m.tenantId = t.id AND m.isActive = 1) AS staffCount,
+            (SELECT COUNT(*) FROM customers c WHERE c.tenantId = t.id) AS customerCount,
+            (SELECT MAX(b.createdAt) FROM bills b WHERE b.tenantId = t.id) AS lastBillAt
+        FROM tenants t
+        """
+    )
+    fun observeTenantUsageStats(): Flow<List<TenantUsageStats>>
+
+    @Query("SELECT * FROM audit_logs WHERE tenantId = :tenantId ORDER BY createdAt DESC LIMIT 50")
+    fun observeAuditLogsForTenantAdmin(tenantId: String): Flow<List<AuditLogEntity>>
+
+    /** A plan request is pending until an admin assigns a plan or rejects it after the request time. */
+    @Query(
+        """
+        SELECT r.* FROM audit_logs r
+        WHERE r.action = 'PLAN_UPGRADE_REQUESTED'
+        AND NOT EXISTS (
+            SELECT 1 FROM audit_logs a
+            WHERE a.tenantId = r.tenantId
+            AND a.action IN ('ADMIN_PLAN_ASSIGNED', 'ADMIN_PLAN_REQUEST_REJECTED')
+            AND a.createdAt >= r.createdAt
+        )
+        ORDER BY r.createdAt DESC
+        """
+    )
+    fun observePendingPlanRequests(): Flow<List<AuditLogEntity>>
+
+    @Query(
+        """
+        SELECT r.* FROM audit_logs r
+        WHERE r.tenantId = :tenantId AND r.action = 'PLAN_UPGRADE_REQUESTED'
+        AND NOT EXISTS (
+            SELECT 1 FROM audit_logs a
+            WHERE a.tenantId = r.tenantId
+            AND a.action IN ('ADMIN_PLAN_ASSIGNED', 'ADMIN_PLAN_REQUEST_REJECTED')
+            AND a.createdAt >= r.createdAt
+        )
+        ORDER BY r.createdAt DESC
+        """
+    )
+    fun observePendingPlanRequestsForTenant(tenantId: String): Flow<List<AuditLogEntity>>
 
     // --- Atomic Transactional Workflows ---
 
