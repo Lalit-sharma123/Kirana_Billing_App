@@ -150,6 +150,7 @@ fun HomeDashboardScreen(
     val bills by viewModel.bills.collectAsStateWithLifecycle()
     val products by viewModel.activeProducts.collectAsStateWithLifecycle()
     val customers by viewModel.customers.collectAsStateWithLifecycle()
+    val cloud by viewModel.cloudState.collectAsStateWithLifecycle()
 
     var rangeKey by rememberSaveable { mutableStateOf(DashRange.TODAY) }
     var customFrom by rememberSaveable { mutableStateOf<Long?>(null) }
@@ -201,7 +202,11 @@ fun HomeDashboardScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
-            HeroHeader(title = tenantContext.tenant.name, subtitle = "${rangeKey.label} • $rangeTitle") {
+            HeroHeader(
+                title = tenantContext.tenant.name,
+                subtitle = "${rangeKey.label} • $rangeTitle",
+                trailing = { com.example.ui.components.CloudStatusPill(cloud.status, onDark = true, modifier = Modifier.testTag("cloud_status")) }
+            ) {
                 Spacer(Modifier.height(10.dp))
                 Row(Modifier.fillMaxWidth()) {
                     HeroStat("Sales", PricingCalculator.formatInr(sales), Modifier.weight(1.3f))

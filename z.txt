@@ -1,0 +1,6 @@
+Create a free project at console.firebase.google.com.
+Download google-services.json and put it in the app/ folder.
+Enable Email/Password sign-in.
+Create the Firestore database and upload the rules with npx firebase-tools@13 deploy --only firestore.
+Add your admin user and its platformAdmins document.
+Rebuild the APK.

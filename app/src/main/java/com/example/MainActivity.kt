@@ -21,16 +21,16 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        val db = KiranaDatabase.getInstance(applicationContext)
-        val repository = KiranaRepository(db.kiranaDao())
-        val sessionPreferences = SessionPreferences(applicationContext)
+        val graph = AppGraph.get(applicationContext)
+        val repository = graph.repository
+        val sessionPreferences = graph.sessionPreferences
 
         setContent {
             val viewModel: KiranaViewModel = viewModel(
-                factory = KiranaViewModel.Factory(repository, sessionPreferences)
+                factory = KiranaViewModel.Factory(repository, sessionPreferences, graph.syncEngine)
             )
             val adminViewModel: AdminViewModel = viewModel(
-                factory = AdminViewModel.Factory(repository, sessionPreferences)
+                factory = AdminViewModel.Factory(repository, sessionPreferences, graph.syncEngine)
             )
             val sessionState by viewModel.sessionState.collectAsStateWithLifecycle()
             val useDarkTheme = sessionState.darkTheme || isSystemInDarkTheme()

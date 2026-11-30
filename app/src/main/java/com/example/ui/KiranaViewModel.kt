@@ -19,6 +19,8 @@ import com.example.data.repository.KiranaRepository
 import com.example.data.repository.PaymentLineDraft
 import com.example.data.repository.TenantContext
 import com.example.data.session.SessionPreferences
+import com.example.data.cloud.CloudStatus
+import com.example.data.cloud.SyncEngine
 import com.example.data.session.SessionState
 import com.example.domain.BillStatus
 import com.example.domain.PaymentMethod
@@ -76,9 +78,17 @@ sealed interface BarcodeScanOutcome {
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
+/** What the UI shows about real-time sync for the current store. */
+data class CloudUiState(
+    val available: Boolean = false,
+    val storeOnCloud: Boolean = false,
+    val status: CloudStatus = CloudStatus.NOT_CONFIGURED
+)
+
 class KiranaViewModel(
     private val repository: KiranaRepository,
-    private val sessionPreferences: SessionPreferences
+    private val sessionPreferences: SessionPreferences,
+    private val syncEngine: SyncEngine? = null
 ) : ViewModel() {
 
     private val _events = MutableSharedFlow<String>(extraBufferCapacity = 16)
@@ -96,6 +106,14 @@ class KiranaViewModel(
     private val _tenantContext = MutableStateFlow<TenantContext?>(null)
     val tenantContext: StateFlow<TenantContext?> = _tenantContext.asStateFlow()
 
+    val cloudState: StateFlow<CloudUiState> = combine(repository.cloud.status, tenantContext) { status, ctx ->
+        CloudUiState(
+            available = repository.cloud.isAvailable,
+            storeOnCloud = ctx?.tenant?.cloudEnabled == true,
+            status = if (ctx?.tenant?.cloudEnabled == true) status else CloudStatus.NOT_CONFIGURED
+        )
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), CloudUiState(available = repository.cloud.isAvailable))
+
     private val _adminUsesDefaultPassword = MutableStateFlow(false)
     val adminUsesDefaultPassword = _adminUsesDefaultPassword.asStateFlow()
 
@@ -106,6 +124,12 @@ class KiranaViewModel(
     val lastCompletedBillId = _lastCompletedBillId.asStateFlow()
 
     init {
+        // Real-time sync follows the active store
+        viewModelScope.launch {
+            tenantContext.collect { ctx ->
+                if (ctx != null && ctx.tenant.cloudEnabled) syncEngine?.startStore(ctx.tenant.id) else syncEngine?.stopStore()
+            }
+        }
         viewModelScope.launch {
             repository.ensurePlatformPlansSeeded()
             repository.ensurePlatformAdminSeeded()
@@ -352,7 +376,33 @@ class KiranaViewModel(
     fun logout() {
         viewModelScope.launch {
             _cartState.value = PosCartState()
+            syncEngine?.stopAll()
+            repository.cloud.signOut()
             sessionPreferences.clearSession()
+        }
+    }
+
+    fun moveStoreToCloud(password: String, onDone: () -> Unit, onError: (String) -> Unit) {
+        val ctx = _tenantContext.value ?: return
+        viewModelScope.launch {
+            repository.moveStoreToCloud(ctx, password)
+                .onSuccess {
+                    _events.emit("${ctx.tenant.name} is now live on the cloud")
+                    onDone()
+                }
+                .onFailure { onError(it.message ?: "Could not move the store to the cloud") }
+        }
+    }
+
+    fun enableStaffOnCloud(membershipId: String, pin: String, onDone: () -> Unit, onError: (String) -> Unit) {
+        val ctx = _tenantContext.value ?: return
+        viewModelScope.launch {
+            repository.enableStaffOnCloud(ctx, membershipId, pin)
+                .onSuccess {
+                    _events.emit("Cloud login ready. They can now sign in on any phone.")
+                    onDone()
+                }
+                .onFailure { onError(it.message ?: "Could not enable cloud login") }
         }
     }
 
@@ -593,6 +643,28 @@ class KiranaViewModel(
         }
     }
 
+    fun showMessage(message: String) {
+        _events.tryEmit(message)
+    }
+
+    fun generateBarcode(onResult: (String) -> Unit) {
+        val ctx = _tenantContext.value ?: return
+        viewModelScope.launch {
+            runCatching { repository.generateUniqueBarcode(ctx) }
+                .onSuccess(onResult)
+                .onFailure { _events.emit(it.message ?: "Could not generate barcode") }
+        }
+    }
+
+    fun assignMissingBarcodes() {
+        val ctx = _tenantContext.value ?: return
+        viewModelScope.launch {
+            repository.assignMissingBarcodes(ctx)
+                .onSuccess { n -> _events.emit(if (n == 0) "Every product already has a barcode" else "Generated barcodes for $n products") }
+                .onFailure { _events.emit(it.message ?: "Could not generate barcodes") }
+        }
+    }
+
     fun archiveProduct(productId: String, active: Boolean) {
         val ctx = _tenantContext.value ?: return
         viewModelScope.launch {
@@ -708,11 +780,12 @@ class KiranaViewModel(
 
     class Factory(
         private val repository: KiranaRepository,
-        private val sessionPreferences: SessionPreferences
+        private val sessionPreferences: SessionPreferences,
+        private val syncEngine: SyncEngine? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            return KiranaViewModel(repository, sessionPreferences) as T
+            return KiranaViewModel(repository, sessionPreferences, syncEngine) as T
         }
     }
 }

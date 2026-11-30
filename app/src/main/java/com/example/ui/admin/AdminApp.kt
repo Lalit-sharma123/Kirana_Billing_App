@@ -227,6 +227,7 @@ private fun AdminOverviewScreen(
     val stores by viewModel.stores.collectAsStateWithLifecycle()
     val requests by viewModel.pendingRequests.collectAsStateWithLifecycle()
     val defaultPwd by viewModel.usesDefaultPassword.collectAsStateWithLifecycle()
+    val cloudStatus by viewModel.cloudStatus.collectAsStateWithLifecycle()
     val storeNames = remember(stores) { stores.associate { it.tenant.id to it.tenant.name } }
 
     LazyColumn(
@@ -238,7 +239,7 @@ private fun AdminOverviewScreen(
             HeroHeader(
                 title = "Platform Console",
                 subtitle = "Hello, ${admin?.fullName ?: "Admin"}",
-                trailing = { Icon(Icons.Default.AdminPanelSettings, contentDescription = null, tint = androidx.compose.ui.graphics.Color.White) }
+                trailing = { com.example.ui.components.CloudStatusPill(cloudStatus, onDark = true) }
             ) {
                 Spacer(Modifier.height(10.dp))
                 Row(Modifier.fillMaxWidth()) {

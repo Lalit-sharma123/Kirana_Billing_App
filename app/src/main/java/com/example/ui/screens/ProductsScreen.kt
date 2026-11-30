@@ -24,6 +24,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Search
@@ -86,6 +87,9 @@ fun ProductsScreen(
     var showProductForm by remember { mutableStateOf(false) }
     var prefillCodeForForm by remember { mutableStateOf<String?>(null) }
     var showCsvImport by remember { mutableStateOf(false) }
+    var labelProduct by remember { mutableStateOf<ProductEntity?>(null) }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val missingBarcodes = products.count { it.isActive && it.barcode.isNullOrBlank() }
 
     LaunchedEffect(prefillBarcode) {
         if (!prefillBarcode.isNullOrBlank() && canEdit) {
@@ -148,6 +152,33 @@ fun ProductsScreen(
                             Spacer(Modifier.width(6.dp))
                             Text("CSV Import")
                         }
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    if (canEdit && missingBarcodes > 0) {
+                        androidx.compose.material3.FilledTonalButton(
+                            onClick = { viewModel.assignMissingBarcodes() },
+                            modifier = Modifier.weight(1f).testTag("generate_missing_barcodes")
+                        ) {
+                            Icon(Icons.Default.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Barcodes for $missingBarcodes", maxLines = 1)
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val withCodes = filtered.filter { it.isActive && !it.barcode.isNullOrBlank() }
+                            runCatching {
+                                com.example.util.BarcodeTools.shareLabelSheet(context, tenantContext.tenant.name, withCodes.map { it to 1 })
+                            }.onFailure { viewModel.showMessage(it.message ?: "Could not create labels") }
+                        },
+                        modifier = Modifier.weight(1f).testTag("print_all_labels")
+                    ) {
+                        Icon(Icons.Default.Print, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Print labels", maxLines = 1)
                     }
                 }
 
@@ -245,6 +276,13 @@ fun ProductsScreen(
                                     )
                                 }
 
+                                Column {
+                                    if (!p.barcode.isNullOrBlank()) {
+                                        IconButton(onClick = { labelProduct = p }) {
+                                            Icon(Icons.Default.Print, contentDescription = "Barcode label for ${p.name}")
+                                        }
+                                    }
+                                }
                                 if (canEdit) {
                                     Column {
                                         IconButton(onClick = {
@@ -270,10 +308,46 @@ fun ProductsScreen(
         }
     }
 
+    labelProduct?.let { p ->
+        var copies by remember(p.id) { mutableStateOf("1") }
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { labelProduct = null },
+            title = { Text(p.name) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    com.example.ui.components.BarcodeImage(p.barcode!!, modifier = Modifier.fillMaxWidth())
+                    Text(
+                        "${PricingCalculator.formatInr(p.sellingPricePaise)} / ${PricingCalculator.formatQuantity(p.rateQuantity, p.rateUnit)}",
+                        style = MaterialTheme.typography.titleMedium.copy(fontFamily = JetBrainsMono),
+                        fontWeight = FontWeight.Bold
+                    )
+                    OutlinedTextField(
+                        value = copies,
+                        onValueChange = { copies = it.filter(Char::isDigit).take(3) },
+                        label = { Text("Number of labels") },
+                        singleLine = true,
+                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Number)
+                    )
+                    Text("Prints on A4 (24 labels per page). Stick them on the shelf or pack and scan at billing.", style = MaterialTheme.typography.bodySmall)
+                }
+            },
+            confirmButton = {
+                androidx.compose.material3.Button(onClick = {
+                    runCatching {
+                        com.example.util.BarcodeTools.shareLabelSheet(context, tenantContext.tenant.name, listOf(p to (copies.toIntOrNull() ?: 1)))
+                    }.onFailure { viewModel.showMessage(it.message ?: "Could not create labels") }
+                    labelProduct = null
+                }) { Text("Print / share") }
+            },
+            dismissButton = { androidx.compose.material3.TextButton(onClick = { labelProduct = null }) { Text("Close") } }
+        )
+    }
+
     if (showProductForm) {
         ProductEditorDialog(
             existing = editingProduct,
             initialBarcode = prefillCodeForForm,
+            onGenerateBarcode = { cb -> viewModel.generateBarcode(cb) },
             categories = categories.map { it.name }.ifEmpty { listOf("General") },
             onDismiss = { showProductForm = false },
             onSave = { name, desc, sku, barcode, category, brand, cost, sell, mrp, tax, rateQty, rateUnit, baseUnit, isLoose, stock, minStock, pubVisible, onErr ->
@@ -323,6 +397,7 @@ fun ProductsScreen(
 private fun ProductEditorDialog(
     existing: ProductEntity?,
     initialBarcode: String?,
+    onGenerateBarcode: (onResult: (String) -> Unit) -> Unit,
     categories: List<String>,
     onDismiss: () -> Unit,
     onSave: (
@@ -380,22 +455,28 @@ private fun ProductEditorDialog(
                     })
                     Text("Loose Product (sold by weight/volume without barcode)")
                 }
-                if (!isLoose) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        OutlinedTextField(
-                            value = barcode,
-                            onValueChange = { barcode = it },
-                            label = { Text("Barcode (EAN/UPC)") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f).testTag("prod_barcode_input")
-                        )
-                        IconButton(onClick = { showBarcodeScanner = true }) {
-                            Icon(Icons.Default.QrCodeScanner, contentDescription = "Scan Barcode")
-                        }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = barcode,
+                        onValueChange = { barcode = it.trim() },
+                        label = { Text(if (isLoose) "Shelf barcode (optional)" else "Barcode (EAN/UPC)") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f).testTag("prod_barcode_input")
+                    )
+                    IconButton(onClick = { showBarcodeScanner = true }) {
+                        Icon(Icons.Default.QrCodeScanner, contentDescription = "Scan Barcode")
                     }
+                }
+                if (barcode.isBlank()) {
+                    androidx.compose.material3.TextButton(
+                        onClick = { onGenerateBarcode { barcode = it } },
+                        modifier = Modifier.testTag("generate_barcode_button")
+                    ) { Text("No barcode? Generate one for this product") }
+                } else {
+                    com.example.ui.components.BarcodeImage(barcode, modifier = Modifier.fillMaxWidth(), height = 50)
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(

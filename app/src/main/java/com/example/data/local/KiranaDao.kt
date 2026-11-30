@@ -6,6 +6,7 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
 import androidx.room.Update
+import androidx.room.Upsert
 import com.example.domain.BillStatus
 import com.example.domain.PaymentMethod
 import com.example.domain.PaymentStatus
@@ -128,6 +129,10 @@ interface KiranaDao {
     @Query("SELECT * FROM products WHERE id = :productId AND tenantId = :tenantId LIMIT 1")
     suspend fun getProductById(tenantId: String, productId: String): ProductEntity?
 
+    /** Includes archived products, because the (tenantId, barcode) unique index covers them too. */
+    @Query("SELECT * FROM products WHERE barcode = :barcode AND tenantId = :tenantId LIMIT 1")
+    suspend fun findAnyProductByBarcode(tenantId: String, barcode: String): ProductEntity?
+
     @Query("SELECT * FROM products WHERE barcode = :barcode AND tenantId = :tenantId AND isActive = 1 LIMIT 1")
     suspend fun findProductByBarcode(tenantId: String, barcode: String): ProductEntity?
 
@@ -182,6 +187,16 @@ interface KiranaDao {
     @Query("SELECT * FROM bills WHERE receiptToken = :receiptToken LIMIT 1")
     suspend fun getBillByReceiptToken(receiptToken: String): BillWithDetails?
 
+    /** Bill number that already used this UPI reference (UTR), if any. Voided/refunded bills are ignored. */
+    @Query(
+        """
+        SELECT b.billNumber FROM bill_payments p INNER JOIN bills b ON b.id = p.billId
+        WHERE p.tenantId = :tenantId AND p.method = 'UPI' AND p.reference = :reference AND b.status = 'COMPLETED'
+        LIMIT 1
+        """
+    )
+    suspend fun findBillNumberByUpiReference(tenantId: String, reference: String): String?
+
     @Query("SELECT * FROM bills WHERE tenantId = :tenantId AND idempotencyKey = :idempotencyKey LIMIT 1")
     suspend fun findBillByIdempotencyKey(tenantId: String, idempotencyKey: String): BillEntity?
 
@@ -225,6 +240,40 @@ interface KiranaDao {
 
     @Query("SELECT COALESCE(SUM(grandTotalPaise), 0) FROM bills WHERE status = 'COMPLETED'")
     fun observeGlobalGmvPaise(): Flow<Long>
+
+    // --- Cloud sync: insert-or-update without deleting children (never use REPLACE on parents) ---
+    @Upsert suspend fun upsertTenant(tenant: TenantEntity)
+    @Upsert suspend fun upsertUser(user: UserEntity)
+    @Upsert suspend fun upsertMembership(membership: TenantMembershipEntity)
+    @Upsert suspend fun upsertProduct(product: ProductEntity)
+    @Upsert suspend fun upsertCustomer(customer: CustomerEntity)
+    @Upsert suspend fun upsertCreditTransaction(tx: CustomerCreditTransactionEntity)
+    @Upsert suspend fun upsertBill(bill: BillEntity)
+    @Upsert suspend fun upsertBillItems(items: List<BillItemEntity>)
+    @Upsert suspend fun upsertBillPayments(payments: List<BillPaymentEntity>)
+    @Upsert suspend fun upsertStockMovement(movement: StockMovementEntity)
+    @Upsert suspend fun upsertAuditLog(log: AuditLogEntity)
+
+    @Query("SELECT * FROM tenant_memberships WHERE tenantId = :tenantId AND userId = :userId LIMIT 1")
+    suspend fun getMembershipAnyStatus(tenantId: String, userId: String): TenantMembershipEntity?
+
+    @Query("SELECT * FROM tenant_memberships WHERE id = :membershipId LIMIT 1")
+    suspend fun getMembershipById(membershipId: String): TenantMembershipEntity?
+
+    @Query("SELECT * FROM customer_credit_transactions WHERE tenantId = :tenantId ORDER BY createdAt DESC")
+    fun observeCreditTransactionsForTenant(tenantId: String): Flow<List<CustomerCreditTransactionEntity>>
+
+    @Query("SELECT * FROM stock_movements WHERE tenantId = :tenantId ORDER BY createdAt DESC LIMIT 300")
+    fun observeRecentStockMovements(tenantId: String): Flow<List<StockMovementEntity>>
+
+    @Query("SELECT * FROM audit_logs WHERE tenantId = :tenantId ORDER BY createdAt DESC LIMIT 200")
+    fun observeAuditLogsForSync(tenantId: String): Flow<List<AuditLogEntity>>
+
+    @Query("SELECT * FROM tenants WHERE cloudEnabled = 1")
+    fun observeCloudTenants(): Flow<List<TenantEntity>>
+
+    @Query("UPDATE tenants SET cloudEnabled = :enabled WHERE id = :tenantId")
+    suspend fun setTenantCloudEnabled(tenantId: String, enabled: Boolean)
 
     // --- Platform Admin & Plan Limits ---
     @Query("SELECT * FROM users WHERE isSuperAdmin = 1 ORDER BY createdAt ASC LIMIT 1")
@@ -398,7 +447,8 @@ interface KiranaDao {
         changeDuePaise: Long,
         paymentStatus: PaymentStatus,
         syncStatus: SyncStatus,
-        notes: String
+        notes: String,
+        deviceCode: String? = null
     ): BillEntity {
         // Idempotency check prevents duplicate bill submissions or double inventory deduction
         val existing = findBillByIdempotencyKey(tenantId, idempotencyKey)
@@ -415,7 +465,12 @@ interface KiranaDao {
         }
 
         val seq = tenant.nextBillSequence
-        val billNumber = "${tenant.invoicePrefix}-${seq.toString().padStart(4, '0')}"
+        // Cloud stores bill from several phones at once; a per-phone code keeps numbers unique
+        val billNumber = if (deviceCode.isNullOrBlank()) {
+            "${tenant.invoicePrefix}-${seq.toString().padStart(4, '0')}"
+        } else {
+            "${tenant.invoicePrefix}-$deviceCode-${seq.toString().padStart(4, '0')}"
+        }
         val billId = UUID.randomUUID().toString()
         val now = System.currentTimeMillis()
 

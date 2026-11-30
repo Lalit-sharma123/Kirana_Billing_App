@@ -60,6 +60,9 @@ data class TenantEntity(
     /** Store's UPI ID (VPA) used to generate the payment QR at checkout. Added in DB v2. */
     @ColumnInfo(defaultValue = "")
     val upiId: String = "",
+    /** True when this store syncs in real time through the cloud. Added in DB v3. */
+    @ColumnInfo(defaultValue = "0")
+    val cloudEnabled: Boolean = false,
     val subscriptionPlanId: String = "plan_trial",
     val subscriptionStatus: SubscriptionStatus = SubscriptionStatus.TRIAL,
     val trialEndsAt: Long = System.currentTimeMillis() + 14L * 86_400_000L,

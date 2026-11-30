@@ -112,6 +112,7 @@ fun PaymentDialog(
     var splitCard by remember { mutableStateOf("") }
     var splitKhata by remember { mutableStateOf("") }
     var notes by remember { mutableStateOf("") }
+    var upiConfirmed by remember { mutableStateOf(false) }
     val upiReady = UpiPayment.isValidVpa(upiId)
 
     fun paise(t: String) = PricingCalculator.rupeesStringToPaise(t) ?: 0L
@@ -136,7 +137,10 @@ fun PaymentDialog(
     val khataUsed = payments.any { it.method == PaymentMethod.KHATA }
     // Non-cash overpayment can't be returned as change, so block it in split mode
     val nonCashOver = (totalEntered - cashPart) > grandTotalPaise
-    val valid = shortBy == 0L && (!khataUsed || selectedCustomer != null) && !nonCashOver && grandTotalPaise > 0
+    val upiPaise = payments.filter { it.method == PaymentMethod.UPI }.sumOf { it.amountPaise }
+    val utrOk = upiRef.isBlank() || (upiRef.length == 12 && upiRef.all { it.isDigit() })
+    val upiOk = upiPaise == 0L || (upiReady && upiConfirmed && utrOk)
+    val valid = shortBy == 0L && (!khataUsed || selectedCustomer != null) && !nonCashOver && grandTotalPaise > 0 && upiOk
 
     Dialog(
         onDismissRequest = { if (!isSubmitting) onDismiss() },
@@ -210,7 +214,9 @@ fun PaymentDialog(
                                 paymentRef = paymentRef,
                                 reference = upiRef,
                                 onReferenceChange = { upiRef = it },
-                                onSaveUpiId = onSaveUpiId
+                                onSaveUpiId = onSaveUpiId,
+                                confirmed = upiConfirmed,
+                                onConfirmedChange = { upiConfirmed = it }
                             )
 
                             CheckoutMode.CARD -> {
@@ -246,7 +252,7 @@ fun PaymentDialog(
                             CheckoutMode.SPLIT -> {
                                 InfoText("Enter how much is paid each way. Only cash can be more than the bill (change is returned).")
                                 SplitField("Cash", splitCash, "split_cash_input") { splitCash = it }
-                                SplitField("UPI", splitUpi, "split_upi_input") { splitUpi = it }
+                                SplitField("UPI", splitUpi, "split_upi_input") { splitUpi = it; upiConfirmed = false }
                                 SplitField("Card", splitCard, "split_card_input") { splitCard = it }
                                 SplitField("Khata (credit)", splitKhata, "split_khata_input") { splitKhata = it }
                                 OutlinedButton(
@@ -266,7 +272,9 @@ fun PaymentDialog(
                                         paymentRef = paymentRef,
                                         reference = upiRef,
                                         onReferenceChange = { upiRef = it },
-                                        onSaveUpiId = onSaveUpiId
+                                        onSaveUpiId = onSaveUpiId,
+                                        confirmed = upiConfirmed,
+                                        onConfirmedChange = { upiConfirmed = it }
                                     )
                                 }
                                 if (khataUsed && selectedCustomer == null) {
@@ -352,7 +360,9 @@ private fun UpiPanel(
     paymentRef: String,
     reference: String,
     onReferenceChange: (String) -> Unit,
-    onSaveUpiId: ((String, () -> Unit, (String) -> Unit) -> Unit)?
+    onSaveUpiId: ((String, () -> Unit, (String) -> Unit) -> Unit)?,
+    confirmed: Boolean,
+    onConfirmedChange: (Boolean) -> Unit
 ) {
     if (!upiReady) {
         var vpa by remember { mutableStateOf(upiId) }
@@ -419,14 +429,35 @@ private fun UpiPanel(
             )
         }
     }
-    WarningText("Confirm only after you see the money arrive in your UPI app or SMS.", color = MaterialTheme.colorScheme.onSurfaceVariant)
     OutlinedTextField(
         value = reference,
-        onValueChange = { onReferenceChange(it.filter(Char::isLetterOrDigit).take(22)) },
-        label = { Text("UPI reference / UTR (optional)") },
+        onValueChange = { onReferenceChange(it.filter(Char::isDigit).take(12)) },
+        label = { Text("UPI reference / UTR, 12 digits (optional)") },
+        supportingText = {
+            Text(
+                if (reference.isNotEmpty() && reference.length != 12) "${reference.length}/12 digits" else "Shown in your UPI app or bank SMS. Each UTR can be used only once."
+            )
+        },
+        isError = reference.isNotEmpty() && reference.length != 12,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
         singleLine = true,
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier.fillMaxWidth().testTag("upi_utr_input")
     )
+    Surface(
+        color = if (confirmed) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.secondaryContainer,
+        shape = RoundedCornerShape(12.dp),
+        onClick = { onConfirmedChange(!confirmed) },
+        modifier = Modifier.fillMaxWidth().testTag("upi_received_check")
+    ) {
+        Row(Modifier.padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            androidx.compose.material3.Checkbox(checked = confirmed, onCheckedChange = onConfirmedChange)
+            Text(
+                "I have received ${PricingCalculator.formatInr(amountPaise)} in my UPI app / bank SMS",
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+    }
 }
 
 @Composable

@@ -1,0 +1,141 @@
+rules_version = '2';
+
+// KiranaHub security rules.
+// - A store's data is visible only to that store's active members and to platform admins.
+// - Plans, suspension and subscription dates can only be changed by a platform admin.
+// - Platform admins are the account ids listed in /platformAdmins (add them in the Firebase console).
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function isAdmin() {
+      return signedIn() && exists(/databases/$(database)/documents/platformAdmins/$(request.auth.uid));
+    }
+    function memberDoc(tid) {
+      return /databases/$(database)/documents/tenants/$(tid)/members/$(request.auth.uid);
+    }
+    function isMember(tid) {
+      return signedIn() && exists(memberDoc(tid)) && get(memberDoc(tid)).data.isActive == true;
+    }
+    function hasRole(tid, roles) {
+      return isMember(tid) && get(memberDoc(tid)).data.role in roles;
+    }
+    function storeOpen(tid) {
+      return get(/databases/$(database)/documents/tenants/$(tid)).data.isSuspended != true;
+    }
+    function onlyChanges(keys) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
+    }
+
+    // Platform admins: managed only from the Firebase console
+    match /platformAdmins/{uid} {
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow write: if false;
+    }
+
+    // Subscription plans: everyone signed in can read; only admins edit
+    match /plans/{planId} {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+
+    match /tenants/{tid} {
+      allow read: if isAdmin() || isMember(tid);
+
+      // A shopkeeper can create their own store, but only on the free trial
+      allow create: if isAdmin() || (
+        signedIn()
+        && request.resource.data.ownerAuthUid == request.auth.uid
+        && request.resource.data.subscriptionPlanId == 'plan_trial'
+        && request.resource.data.subscriptionStatus == 'TRIAL'
+        && request.resource.data.isSuspended == false
+        && request.resource.data.currentPeriodEndsAt <= request.time.toMillis() + 15 * 86400000
+      );
+
+      // Owners/managers edit the shop profile; plan, dates and suspension stay admin-only
+      allow update: if isAdmin() || (
+        hasRole(tid, ['OWNER', 'MANAGER'])
+        && onlyChanges(['name', 'ownerName', 'phone', 'address', 'city', 'state', 'pinCode', 'businessType',
+                        'gstin', 'currencyCode', 'taxEnabled', 'defaultTaxPercent', 'invoicePrefix',
+                        'receiptFooter', 'publicCatalogEnabled', 'storeHours', 'upiId', 'updatedAt'])
+      );
+      allow delete: if false;
+
+      match /members/{uid} {
+        allow read: if isAdmin() || isMember(tid) || (signedIn() && request.auth.uid == uid);
+        allow create: if isAdmin()
+          // the owner registers themself right after creating the store
+          || (signedIn() && uid == request.auth.uid
+              && get(/databases/$(database)/documents/tenants/$(tid)).data.ownerAuthUid == request.auth.uid
+              && request.resource.data.role == 'OWNER')
+          // the owner adds staff (never another owner)
+          || (hasRole(tid, ['OWNER']) && request.resource.data.role != 'OWNER');
+        allow update: if isAdmin() || (
+          hasRole(tid, ['OWNER']) && uid != request.auth.uid
+          && resource.data.role != 'OWNER' && request.resource.data.role != 'OWNER'
+        );
+        allow delete: if isAdmin();
+      }
+
+      match /categories/{id} {
+        allow read: if isAdmin() || isMember(tid);
+        allow write: if isAdmin() || hasRole(tid, ['OWNER', 'MANAGER', 'INVENTORY_MANAGER']);
+      }
+
+      match /products/{id} {
+        allow read: if isAdmin() || isMember(tid);
+        allow create: if isAdmin() || hasRole(tid, ['OWNER', 'MANAGER', 'INVENTORY_MANAGER']);
+        // Cashiers may only move stock (sales); editing prices etc. needs product rights
+        allow update: if isAdmin()
+          || hasRole(tid, ['OWNER', 'MANAGER', 'INVENTORY_MANAGER'])
+          || (isMember(tid) && onlyChanges(['stockMilli', 'updatedAt']));
+        allow delete: if false;
+      }
+
+      match /customers/{id} {
+        allow read, create, update: if isAdmin() || isMember(tid);
+        allow delete: if false;
+      }
+
+      match /creditTransactions/{id} {
+        allow read, create: if isAdmin() || isMember(tid);
+        allow update, delete: if false;
+      }
+
+      match /bills/{id} {
+        allow read: if isAdmin() || isMember(tid);
+        allow create: if isAdmin() || (hasRole(tid, ['OWNER', 'MANAGER', 'CASHIER']) && storeOpen(tid));
+        // Bills are permanent; only void/refund status may change
+        allow update: if isAdmin() || (hasRole(tid, ['OWNER', 'MANAGER']) && onlyChanges(['status', 'paymentStatus']));
+        allow delete: if false;
+      }
+
+      match /stockMovements/{id} {
+        allow read, create: if isAdmin() || isMember(tid);
+        allow update, delete: if false;
+      }
+    }
+
+    // Usage counters each store reports for the admin console
+    match /tenantStats/{tid} {
+      allow read: if isAdmin() || isMember(tid);
+      allow write: if isAdmin() || isMember(tid);
+    }
+
+    // Activity log for every store (plan requests live here too)
+    match /auditLogs/{id} {
+      allow read: if isAdmin() || isMember(resource.data.tenantId);
+      // Stores can't forge admin actions
+      allow create: if isAdmin() || (
+        isMember(request.resource.data.tenantId)
+        && !request.resource.data.action.matches('(ADMIN_|TENANT_).*')
+      );
+      allow update, delete: if false;
+    }
+
+    // Sign-in looks up "which stores am I a member of" across all stores
+    match /{path=**}/members/{uid} {
+      allow read: if signedIn() && (resource.data.authUid == request.auth.uid || isAdmin());
+    }
+  }
+}

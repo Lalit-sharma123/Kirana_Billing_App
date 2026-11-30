@@ -28,10 +28,17 @@ import com.example.domain.SyncStatus
 import com.example.domain.UnitType
 import com.example.domain.UserRole
 import com.example.data.local.TenantUsageStats
+import com.example.data.cloud.CloudAuthException
+import com.example.data.cloud.CloudBackend
+import com.example.data.cloud.CloudMappers
+import com.example.data.cloud.CloudMember
+import com.example.data.cloud.CloudQuery
+import com.example.data.cloud.NoCloudBackend
 import com.example.domain.SubscriptionRules
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.firstOrNull
 import java.math.BigDecimal
 import java.security.MessageDigest
@@ -71,7 +78,142 @@ data class PaymentLineDraft(
     val reference: String = ""
 )
 
-class KiranaRepository(private val dao: KiranaDao) {
+/**
+ * @param cloud real-time cloud (Firebase) or [NoCloudBackend] for a phone-only install.
+ * @param deviceCode short per-phone code used in bill numbers of cloud stores (several phones bill at once).
+ */
+class KiranaRepository(
+    private val dao: KiranaDao,
+    val cloud: CloudBackend = NoCloudBackend,
+    private val deviceCode: String? = null
+) {
+
+    // --- Cloud helpers ---
+    private val cloudSignedIn: Boolean get() = cloud.isAvailable && cloud.currentUid() != null
+
+    private fun mirrorTenantAdminFields(t: TenantEntity) {
+        if (t.cloudEnabled && cloudSignedIn) {
+            cloud.write(CloudMappers.tenantPath(t.id), CloudMappers.tenantAdmin(t) + ("updatedAt" to System.currentTimeMillis()))
+        }
+    }
+
+    private fun mirrorAudit(log: AuditLogEntity) {
+        if (cloudSignedIn) cloud.write("${CloudMappers.AUDIT}/${log.id}", CloudMappers.auditToMap(log))
+    }
+
+    /** Publishes a store and its owner membership; afterwards the store syncs in real time. */
+    private suspend fun publishStoreToCloud(tenant: TenantEntity, owner: UserEntity, membershipId: String, ownerUid: String) {
+        cloud.writeAndWait(
+            CloudMappers.tenantPath(tenant.id),
+            CloudMappers.tenantToMap(tenant) + ("ownerAuthUid" to ownerUid)
+        )
+        cloud.writeAndWait(
+            "${CloudMappers.membersCol(tenant.id)}/$ownerUid",
+            CloudMember(ownerUid, membershipId, tenant.id, owner.id, owner.fullName, owner.phone, UserRole.OWNER.name, true, System.currentTimeMillis()).toMap()
+        )
+        dao.setTenantCloudEnabled(tenant.id, true)
+    }
+
+    /** After a cloud sign-in: brings this person's stores and memberships onto this phone. */
+    private suspend fun hydrateFromCloud(uid: String, phone: String, password: String) {
+        val members = cloud.query("members", CloudQuery(whereEqual = "authUid" to uid), collectionGroup = true).map(CloudMember::from)
+        val localUser = dao.getUserByPhone(phone)
+        val hash = hashPassword(password)
+        val user = if (localUser == null) {
+            UserEntity(
+                id = members.firstOrNull()?.userId?.ifBlank { null } ?: UUID.randomUUID().toString(),
+                fullName = members.firstOrNull()?.fullName.orEmpty(),
+                phone = phone,
+                passwordHash = hash
+            ).also { dao.insertUser(it) }
+        } else {
+            // Keep the offline password in step with the cloud password
+            dao.updateUserPassword(localUser.id, hash)
+            localUser
+        }
+        for (m in members) {
+            val doc = cloud.get(CloudMappers.tenantPath(m.tenantId)) ?: continue
+            val existingTenant = dao.getTenantById(m.tenantId)
+            dao.upsertTenant(CloudMappers.tenantFromMap(m.tenantId, doc.data, existingTenant))
+            val existing = dao.getMembershipById(m.membershipId) ?: dao.getMembershipAnyStatus(m.tenantId, user.id)
+            dao.upsertMembership(
+                TenantMembershipEntity(
+                    id = existing?.id ?: m.membershipId,
+                    tenantId = m.tenantId,
+                    userId = user.id,
+                    role = UserRole.entries.firstOrNull { it.name == m.role } ?: UserRole.CASHIER,
+                    isActive = m.isActive,
+                    createdAt = existing?.createdAt ?: m.createdAt
+                )
+            )
+        }
+    }
+
+    /** Owner moves an existing phone-only store to the cloud so other phones and the admin see it live. */
+    suspend fun moveStoreToCloud(ctx: TenantContext, password: String): Result<Unit> = runCatching {
+        require(ctx.role == UserRole.OWNER) { "Only the store owner can move the store to the cloud" }
+        require(cloud.isAvailable) { "Cloud is not set up in this app yet" }
+        require(!ctx.tenant.cloudEnabled) { "This store is already on the cloud" }
+        require(verifyPassword(password, ctx.user.passwordHash)) { "Password is incorrect" }
+        val uid = try {
+            cloud.signUp(ctx.user.phone, password)
+        } catch (e: CloudAuthException) {
+            when (e.kind) {
+                CloudAuthException.Kind.ACCOUNT_EXISTS -> cloud.signIn(ctx.user.phone, password)
+                CloudAuthException.Kind.NETWORK -> throw IllegalStateException("Connect to the internet to move the store to the cloud")
+                else -> throw IllegalStateException(e.message)
+            }
+        }
+        // The platform admin controls plans in the cloud: the store starts on a fresh trial until a plan is approved
+        val now = System.currentTimeMillis()
+        val tenant = (dao.getTenantById(ctx.tenant.id) ?: ctx.tenant).copy(
+            subscriptionPlanId = "plan_trial",
+            subscriptionStatus = SubscriptionStatus.TRIAL,
+            trialEndsAt = now + 14 * SubscriptionRules.DAY_MS,
+            currentPeriodEndsAt = now + 14 * SubscriptionRules.DAY_MS,
+            isSuspended = false,
+            updatedAt = now
+        )
+        dao.updateTenant(tenant)
+        val membership = dao.getActiveMembership(ctx.tenant.id, ctx.user.id) ?: throw IllegalStateException("Owner membership missing")
+        publishStoreToCloud(tenant.copy(cloudEnabled = true), ctx.user, membership.id, uid)
+        dao.insertAuditLog(
+            AuditLogEntity(
+                id = UUID.randomUUID().toString(), tenantId = tenant.id, actorUserId = ctx.user.id, actorName = ctx.user.fullName,
+                action = "STORE_MOVED_TO_CLOUD", entityType = "TENANT", entityId = tenant.id,
+                details = "${tenant.name} now syncs in real time"
+            )
+        )
+    }
+
+    /** Gives an existing staff member a cloud login (needed after a store moves to the cloud). */
+    suspend fun enableStaffOnCloud(ctx: TenantContext, membershipId: String, pin: String): Result<Unit> = runCatching {
+        ctx.requirePermission(Permission.MANAGE_STAFF)
+        require(ctx.tenant.cloudEnabled) { "This store is not on the cloud" }
+        require(pin.length >= 4) { "PIN must be at least 4 characters" }
+        val member = dao.getMembershipById(membershipId)?.takeIf { it.tenantId == ctx.tenant.id }
+            ?: throw IllegalArgumentException("Staff member not found")
+        val user = dao.getUserById(member.userId) ?: throw IllegalArgumentException("Staff member not found")
+        val uid = cloudAccountFor(user.phone, pin)
+        cloud.write(
+            "${CloudMappers.membersCol(ctx.tenant.id)}/$uid",
+            CloudMember(uid, member.id, ctx.tenant.id, user.id, user.fullName, user.phone, member.role.name, member.isActive, member.createdAt).toMap()
+        )
+        dao.updateUserPassword(user.id, hashPassword(pin))
+    }
+
+    private suspend fun cloudAccountFor(phone: String, pin: String): String = try {
+        cloud.createOrVerifyOtherAccount(phone, pin)
+    } catch (e: CloudAuthException) {
+        throw IllegalArgumentException(
+            when (e.kind) {
+                CloudAuthException.Kind.INVALID_CREDENTIALS -> "$phone already has a KiranaHub login with a different PIN. Enter their existing PIN."
+                CloudAuthException.Kind.NETWORK -> "Connect to the internet to add staff to a cloud store"
+                else -> e.message ?: "Could not create the staff login"
+            }
+        )
+    }
+
 
     suspend fun ensurePlatformPlansSeeded() {
         val existing = dao.getSubscriptionPlanById("plan_trial")
@@ -143,7 +285,8 @@ class KiranaRepository(private val dao: KiranaDao) {
         pinCode: String,
         businessType: String,
         gstin: String,
-        invoicePrefix: String
+        invoicePrefix: String,
+        useCloud: Boolean = true
     ): Result<TenantContext> = runCatching {
         ensurePlatformPlansSeeded()
         require(fullName.isNotBlank()) { "Full name is required" }
@@ -173,6 +316,23 @@ class KiranaRepository(private val dao: KiranaDao) {
             )
         }
 
+        // Cloud account first; if there's no internet the store is created on this phone and can move to the cloud later
+        val ownerUid: String? = if (useCloud && cloud.isAvailable) {
+            try {
+                cloud.signUp(cleanPhone, password)
+            } catch (e: CloudAuthException) {
+                when (e.kind) {
+                    CloudAuthException.Kind.ACCOUNT_EXISTS -> try {
+                        cloud.signIn(cleanPhone, password)
+                    } catch (_: CloudAuthException) {
+                        throw IllegalArgumentException("This mobile number is already registered. Use your existing password.")
+                    }
+                    CloudAuthException.Kind.NETWORK -> null
+                    else -> throw IllegalStateException(e.message)
+                }
+            }
+        } else null
+
         val tenantId = UUID.randomUUID().toString()
         val cleanPrefix = invoicePrefix.trim().uppercase().ifBlank {
             storeName.trim().take(2).uppercase().ifBlank { "KH" }
@@ -200,12 +360,26 @@ class KiranaRepository(private val dao: KiranaDao) {
         )
         val defaultCategories = defaultCategoriesForTenant(tenantId)
         dao.createStoreWithOwnerAtomic(tenant, user, membership, defaultCategories)
-        TenantContext(user = user, tenant = tenant, role = UserRole.OWNER)
+        var finalTenant = tenant
+        if (ownerUid != null) {
+            runCatching { publishStoreToCloud(tenant.copy(cloudEnabled = true), user, membership.id, ownerUid) }
+                .onSuccess { finalTenant = tenant.copy(cloudEnabled = true) }
+        }
+        TenantContext(user = user, tenant = finalTenant, role = UserRole.OWNER)
     }
 
     suspend fun login(phone: String, password: String): Result<Pair<UserEntity, List<TenantEntity>>> = runCatching {
         ensurePlatformPlansSeeded()
         val cleanPhone = normalizePhone(phone)
+        if (cloud.isAvailable) {
+            // Online: the cloud is the source of truth for who can sign in and which stores they belong to.
+            // Offline or wrong cloud password: fall back to this phone's copy.
+            try {
+                val uid = cloud.signIn(cleanPhone, password)
+                hydrateFromCloud(uid, cleanPhone, password)
+            } catch (_: CloudAuthException) {
+            }
+        }
         val user = dao.getUserByPhone(cleanPhone)
         // Same message for unknown number and wrong password, so the form doesn't reveal which numbers are registered
         if (user == null || !verifyPassword(password, user.passwordHash)) {
@@ -241,6 +415,7 @@ class KiranaRepository(private val dao: KiranaDao) {
     }
 
     suspend fun isAdminUsingDefaultPassword(): Boolean {
+        if (cloud.isAvailable) return false // cloud admins set their own password in Firebase
         val admin = dao.getFirstSuperAdmin() ?: return false
         return admin.phone == DEFAULT_ADMIN_PHONE && verifyPassword(DEFAULT_ADMIN_PASSWORD, admin.passwordHash)
     }
@@ -248,6 +423,31 @@ class KiranaRepository(private val dao: KiranaDao) {
     suspend fun loginPlatformAdmin(phone: String, password: String): Result<UserEntity> = runCatching {
         ensurePlatformAdminSeeded()
         val cleanPhone = normalizePhone(phone)
+        if (cloud.isAvailable) {
+            // With the cloud set up, admin access is decided by the cloud (platformAdmins collection), never by this phone
+            val uid = try {
+                cloud.signIn(cleanPhone, password)
+            } catch (e: CloudAuthException) {
+                throw IllegalArgumentException(
+                    if (e.kind == CloudAuthException.Kind.NETWORK) "Admin sign-in needs internet" else "Invalid admin credentials"
+                )
+            }
+            if (cloud.get("${CloudMappers.ADMINS}/$uid") == null) {
+                cloud.signOut()
+                throw IllegalArgumentException("This account is not a platform admin")
+            }
+            val local = dao.getUserByPhone(cleanPhone)
+            return@runCatching if (local == null) {
+                UserEntity(
+                    id = UUID.randomUUID().toString(), fullName = "Platform Admin", phone = cleanPhone,
+                    passwordHash = hashPassword(password), isSuperAdmin = true
+                ).also { dao.insertUser(it) }
+            } else {
+                require(local.isSuperAdmin) { "This mobile number is used by a store account on this phone" }
+                dao.updateUserPassword(local.id, hashPassword(password))
+                dao.getUserById(local.id)!!
+            }
+        }
         val user = dao.getUserByPhone(cleanPhone)
         if (user == null || !user.isSuperAdmin || !verifyPassword(password, user.passwordHash)) {
             throw IllegalArgumentException("Invalid admin credentials")
@@ -264,6 +464,13 @@ class KiranaRepository(private val dao: KiranaDao) {
         require(verifyPassword(currentPassword, user.passwordHash)) { "Current password is incorrect" }
         validatePassword(newPassword)
         require(newPassword != currentPassword) { "New password must be different from the current one" }
+        if (cloudSignedIn) {
+            try {
+                cloud.changePassword(user.phone, currentPassword, newPassword)
+            } catch (e: CloudAuthException) {
+                throw IllegalStateException(if (e.kind == CloudAuthException.Kind.NETWORK) "Connect to the internet to change your password" else e.message)
+            }
+        }
         dao.updateUserPassword(user.id, hashPassword(newPassword))
     }
 
@@ -284,7 +491,12 @@ class KiranaRepository(private val dao: KiranaDao) {
 
     suspend fun getTenantOwner(actor: UserEntity, tenantId: String): UserEntity? {
         require(actor.isSuperAdmin) { "Super Admin privileges required" }
-        return dao.getOwnerForTenant(tenantId)
+        dao.getOwnerForTenant(tenantId)?.let { return it }
+        if (!cloudSignedIn) return null
+        val owner = runCatching {
+            cloud.query(CloudMappers.membersCol(tenantId), CloudQuery(whereEqual = "role" to UserRole.OWNER.name))
+        }.getOrNull()?.firstOrNull()?.let(CloudMember::from) ?: return null
+        return UserEntity(id = owner.userId, fullName = owner.fullName, phone = owner.phone, passwordHash = "")
     }
 
     suspend fun adminAssignPlan(
@@ -300,15 +512,15 @@ class KiranaRepository(private val dao: KiranaDao) {
         val now = System.currentTimeMillis()
         val isTrial = plan.code == "TRIAL"
         val end = now + periodDays * SubscriptionRules.DAY_MS
-        dao.updateTenant(
-            tenant.copy(
-                subscriptionPlanId = plan.id,
-                subscriptionStatus = if (isTrial) SubscriptionStatus.TRIAL else SubscriptionStatus.ACTIVE,
-                currentPeriodEndsAt = end,
-                trialEndsAt = if (isTrial) end else tenant.trialEndsAt,
-                updatedAt = now
-            )
+        val updated = tenant.copy(
+            subscriptionPlanId = plan.id,
+            subscriptionStatus = if (isTrial) SubscriptionStatus.TRIAL else SubscriptionStatus.ACTIVE,
+            currentPeriodEndsAt = end,
+            trialEndsAt = if (isTrial) end else tenant.trialEndsAt,
+            updatedAt = now
         )
+        dao.updateTenant(updated)
+        mirrorTenantAdminFields(updated)
         logAdminAction(actor, tenantId, "ADMIN_PLAN_ASSIGNED", "SUBSCRIPTION", plan.id,
             "${tenant.name}: assigned ${plan.name} for $periodDays days")
     }
@@ -323,13 +535,13 @@ class KiranaRepository(private val dao: KiranaDao) {
             SubscriptionStatus.TRIAL -> SubscriptionStatus.TRIAL
             else -> SubscriptionStatus.ACTIVE
         }
-        dao.updateTenant(
-            tenant.copy(
-                currentPeriodEndsAt = base + days * SubscriptionRules.DAY_MS,
-                subscriptionStatus = status,
-                updatedAt = now
-            )
+        val updated = tenant.copy(
+            currentPeriodEndsAt = base + days * SubscriptionRules.DAY_MS,
+            subscriptionStatus = status,
+            updatedAt = now
         )
+        dao.updateTenant(updated)
+        mirrorTenantAdminFields(updated)
         logAdminAction(actor, tenantId, "ADMIN_SUBSCRIPTION_EXTENDED", "SUBSCRIPTION", tenantId,
             "${tenant.name}: extended by $days days")
     }
@@ -337,7 +549,9 @@ class KiranaRepository(private val dao: KiranaDao) {
     suspend fun adminCancelSubscription(actor: UserEntity, tenantId: String): Result<Unit> = runCatching {
         require(actor.isSuperAdmin) { "Super Admin privileges required" }
         val tenant = dao.getTenantById(tenantId) ?: throw IllegalArgumentException("Store not found")
-        dao.updateTenant(tenant.copy(subscriptionStatus = SubscriptionStatus.CANCELLED, updatedAt = System.currentTimeMillis()))
+        val updated = tenant.copy(subscriptionStatus = SubscriptionStatus.CANCELLED, updatedAt = System.currentTimeMillis())
+        dao.updateTenant(updated)
+        mirrorTenantAdminFields(updated)
         logAdminAction(actor, tenantId, "ADMIN_SUBSCRIPTION_CANCELLED", "SUBSCRIPTION", tenantId,
             "${tenant.name}: subscription cancelled")
     }
@@ -345,6 +559,10 @@ class KiranaRepository(private val dao: KiranaDao) {
     suspend fun adminResetOwnerPassword(actor: UserEntity, tenantId: String, newPassword: String): Result<Unit> = runCatching {
         require(actor.isSuperAdmin) { "Super Admin privileges required" }
         validatePassword(newPassword)
+        val tenant = dao.getTenantById(tenantId) ?: throw IllegalArgumentException("Store not found")
+        require(!tenant.cloudEnabled) {
+            "Cloud stores: passwords are held by Firebase and can only be reset with a server function, which isn't set up yet. The owner can change it from More → Change password."
+        }
         val owner = dao.getOwnerForTenant(tenantId) ?: throw IllegalStateException("Store owner not found")
         require(!owner.isSuperAdmin) { "Cannot reset another admin's password" }
         dao.updateUserPassword(owner.id, hashPassword(newPassword))
@@ -369,6 +587,8 @@ class KiranaRepository(private val dao: KiranaDao) {
         validatePassword(ownerPassword)
         val cleanPhone = normalizePhone(ownerPhone)
         require(dao.getUserByPhone(cleanPhone) == null) { "An account already exists for $cleanPhone" }
+        // Create the owner's cloud login without signing the admin out
+        val ownerUid: String? = if (cloudSignedIn) cloudAccountFor(cleanPhone, ownerPassword) else null
         val ctx = registerOwnerAndStore(
             fullName = ownerName,
             phone = cleanPhone,
@@ -381,10 +601,22 @@ class KiranaRepository(private val dao: KiranaDao) {
             pinCode = "",
             businessType = "Kirana & General Store",
             gstin = "",
-            invoicePrefix = ""
+            invoicePrefix = "",
+            useCloud = false
         ).getOrThrow()
         if (loadStarterCatalog) populateStarterKiranaCatalog(ctx)
         adminAssignPlan(actor, ctx.tenant.id, planId, periodDays).getOrThrow()
+        if (ownerUid != null) {
+            val t = dao.getTenantById(ctx.tenant.id)!!.copy(cloudEnabled = true)
+            val membership = dao.getActiveMembership(t.id, ctx.user.id)!!
+            publishStoreToCloud(t, ctx.user, membership.id, ownerUid)
+            dao.observeCategories(t.id).first().forEach {
+                cloud.write("${CloudMappers.categoriesCol(t.id)}/${it.id}", CloudMappers.categoryToMap(it))
+            }
+            dao.observeAllProducts(t.id).first().forEach {
+                cloud.write("${CloudMappers.productsCol(t.id)}/${it.id}", CloudMappers.productToMap(it))
+            }
+        }
         logAdminAction(actor, ctx.tenant.id, "ADMIN_STORE_CREATED", "TENANT", ctx.tenant.id,
             "Onboarded ${ctx.tenant.name} for ${ctx.user.fullName} (${ctx.user.phone})")
         dao.getTenantById(ctx.tenant.id) ?: ctx.tenant
@@ -398,18 +630,18 @@ class KiranaRepository(private val dao: KiranaDao) {
         entityId: String,
         details: String
     ) {
-        dao.insertAuditLog(
-            AuditLogEntity(
-                id = UUID.randomUUID().toString(),
-                tenantId = tenantId,
-                actorUserId = actor.id,
-                actorName = actor.fullName,
-                action = action,
-                entityType = entityType,
-                entityId = entityId,
-                details = details
-            )
+        val log = AuditLogEntity(
+            id = UUID.randomUUID().toString(),
+            tenantId = tenantId,
+            actorUserId = actor.id,
+            actorName = actor.fullName,
+            action = action,
+            entityType = entityType,
+            entityId = entityId,
+            details = details
         )
+        dao.insertAuditLog(log)
+        mirrorAudit(log)
     }
 
     suspend fun resolveTenantContext(userId: String, tenantId: String): TenantContext? {
@@ -460,18 +692,14 @@ class KiranaRepository(private val dao: KiranaDao) {
     suspend fun toggleTenantSuspension(actor: UserEntity, tenantId: String, suspended: Boolean): Result<Unit> = runCatching {
         require(actor.isSuperAdmin) { "Super Admin privileges required" }
         val tenant = dao.getTenantById(tenantId) ?: throw IllegalArgumentException("Store not found")
-        dao.updateTenant(tenant.copy(isSuspended = suspended, updatedAt = System.currentTimeMillis()))
-        dao.insertAuditLog(
-            AuditLogEntity(
-                id = UUID.randomUUID().toString(),
-                tenantId = tenantId,
-                actorUserId = actor.id,
-                actorName = actor.fullName,
-                action = if (suspended) "TENANT_SUSPENDED" else "TENANT_ACTIVATED",
-                entityType = "TENANT",
-                entityId = tenantId,
-                details = "${tenant.name} status set to ${if (suspended) "Suspended" else "Active"}"
-            )
+        val updated = tenant.copy(isSuspended = suspended, updatedAt = System.currentTimeMillis())
+        dao.updateTenant(updated)
+        mirrorTenantAdminFields(updated)
+        logAdminAction(
+            actor, tenantId,
+            if (suspended) "TENANT_SUSPENDED" else "TENANT_ACTIVATED",
+            "TENANT", tenantId,
+            "${tenant.name} status set to ${if (suspended) "Suspended" else "Active"}"
         )
     }
 
@@ -483,6 +711,7 @@ class KiranaRepository(private val dao: KiranaDao) {
         require(plan.maxProducts >= 1) { "Plan must allow at least 1 product" }
         require(plan.code != "TRIAL" || plan.isActive) { "The free trial plan cannot be deactivated" }
         dao.updateSubscriptionPlan(plan)
+        if (cloudSignedIn) cloud.write("${CloudMappers.PLANS}/${plan.id}", CloudMappers.planToMap(plan))
         logAdminAction(actor, "platform", "ADMIN_PLAN_UPDATED", "PLAN", plan.id,
             "${plan.name}: ${PricingCalculator.formatInr(plan.monthlyPricePaise)}/mo, ${plan.maxStaff} staff, ${plan.maxProducts} SKUs")
     }
@@ -505,6 +734,7 @@ class KiranaRepository(private val dao: KiranaDao) {
                 currentPeriodEndsAt = current.currentPeriodEndsAt,
                 isSuspended = current.isSuspended,
                 nextBillSequence = current.nextBillSequence,
+                cloudEnabled = current.cloudEnabled,
                 updatedAt = System.currentTimeMillis()
             )
         )
@@ -594,17 +824,28 @@ class KiranaRepository(private val dao: KiranaDao) {
             isSuperAdmin = false
         ).also { dao.insertUser(it) }
 
-        val existingMem = dao.getActiveMembership(ctx.tenant.id, staffUser.id)
-        require(existingMem == null) { "User is already an active staff member of this store" }
+        val existingMem = dao.getMembershipAnyStatus(ctx.tenant.id, staffUser.id)
+        require(existingMem == null || !existingMem.isActive) { "User is already an active staff member of this store" }
 
-        dao.insertMembership(
-            TenantMembershipEntity(
-                id = UUID.randomUUID().toString(),
-                tenantId = ctx.tenant.id,
-                userId = staffUser.id,
-                role = role
-            )
+        // Cloud stores: the staff member needs their own cloud login so they can sign in on any phone
+        val staffUid: String? = if (ctx.tenant.cloudEnabled && cloud.isAvailable) cloudAccountFor(cleanPhone, password) else null
+
+        val membership = TenantMembershipEntity(
+            id = existingMem?.id ?: UUID.randomUUID().toString(),
+            tenantId = ctx.tenant.id,
+            userId = staffUser.id,
+            role = role,
+            isActive = true,
+            createdAt = existingMem?.createdAt ?: System.currentTimeMillis()
         )
+        // A previously deactivated person is re-activated instead of hitting the unique (store, user) rule
+        if (existingMem != null) dao.upsertMembership(membership) else dao.insertMembership(membership)
+        if (staffUid != null) {
+            cloud.write(
+                "${CloudMappers.membersCol(ctx.tenant.id)}/$staffUid",
+                CloudMember(staffUid, membership.id, ctx.tenant.id, staffUser.id, staffUser.fullName, staffUser.phone, role.name, true, membership.createdAt).toMap()
+            )
+        }
         dao.insertAuditLog(
             AuditLogEntity(
                 id = UUID.randomUUID().toString(),
@@ -642,6 +883,14 @@ class KiranaRepository(private val dao: KiranaDao) {
         }
         val updated = dao.updateMembershipRoleAndStatus(ctx.tenant.id, membershipId, role, isActive)
         require(updated > 0) { "Staff membership not found in active store" }
+        if (ctx.tenant.cloudEnabled && cloudSignedIn) {
+            // Works offline too: the query falls back to the phone's cache and the write is queued
+            runCatching {
+                cloud.query(CloudMappers.membersCol(ctx.tenant.id), CloudQuery(whereEqual = "membershipId" to membershipId))
+            }.getOrNull()?.forEach { doc ->
+                cloud.write("${CloudMappers.membersCol(ctx.tenant.id)}/${doc.id}", mapOf("role" to role.name, "isActive" to isActive))
+            }
+        }
         dao.insertAuditLog(
             AuditLogEntity(
                 id = UUID.randomUUID().toString(),
@@ -667,6 +916,39 @@ class KiranaRepository(private val dao: KiranaDao) {
                 name = name.trim()
             )
         )
+    }
+
+    /** A fresh in-store EAN-13 that no product in this store uses yet. */
+    suspend fun generateUniqueBarcode(ctx: TenantContext): String {
+        repeat(20) {
+            val code = com.example.util.BarcodeTools.newInStoreEan13()
+            if (dao.findAnyProductByBarcode(ctx.tenant.id, code) == null) return code
+        }
+        throw IllegalStateException("Could not generate a unique barcode, please try again")
+    }
+
+    /** Gives every active product without a barcode its own in-store barcode. Returns how many were assigned. */
+    suspend fun assignMissingBarcodes(ctx: TenantContext): Result<Int> = runCatching {
+        ctx.requirePermission(Permission.EDIT_PRODUCTS)
+        val missing = dao.observeActiveProducts(ctx.tenant.id).firstOrNull().orEmpty().filter { it.barcode.isNullOrBlank() }
+        missing.forEach { p ->
+            dao.updateProduct(p.copy(barcode = generateUniqueBarcode(ctx), updatedAt = System.currentTimeMillis()))
+        }
+        if (missing.isNotEmpty()) {
+            dao.insertAuditLog(
+                AuditLogEntity(
+                    id = UUID.randomUUID().toString(),
+                    tenantId = ctx.tenant.id,
+                    actorUserId = ctx.user.id,
+                    actorName = ctx.user.fullName,
+                    action = "BARCODES_GENERATED",
+                    entityType = "PRODUCT",
+                    entityId = ctx.tenant.id,
+                    details = "Generated barcodes for ${missing.size} products"
+                )
+            )
+        }
+        missing.size
     }
 
     suspend fun findProductByBarcode(ctx: TenantContext, barcode: String): ProductEntity? {
@@ -704,7 +986,7 @@ class KiranaRepository(private val dao: KiranaDao) {
         }
         val cleanBarcode = barcode?.trim()?.ifBlank { null }
         if (cleanBarcode != null) {
-            val conflict = dao.findProductByBarcode(ctx.tenant.id, cleanBarcode)
+            val conflict = dao.findAnyProductByBarcode(ctx.tenant.id, cleanBarcode)
             if (conflict != null && conflict.id != existingId) {
                 throw IllegalArgumentException("Barcode $cleanBarcode is already assigned to ${conflict.name}")
             }
@@ -964,6 +1246,16 @@ class KiranaRepository(private val dao: KiranaDao) {
         val grandTotal = (preBillDiscountTotal - appliedBillDiscount).coerceAtLeast(0L)
 
         val validPayments = payments.filter { it.amountPaise > 0L }
+        // UPI reference (UTR/RRN) is 12 digits; the same UTR can't pay for two bills
+        validPayments.filter { it.method == PaymentMethod.UPI && it.reference.isNotBlank() }.forEach { p ->
+            val utr = p.reference.trim()
+            require(utr.length == 12 && utr.all { it.isDigit() }) { "UPI reference (UTR) must be 12 digits" }
+            if (dao.findBillByIdempotencyKey(ctx.tenant.id, idempotencyKey) == null) {
+                dao.findBillNumberByUpiReference(ctx.tenant.id, utr)?.let { used ->
+                    throw IllegalArgumentException("UTR $utr was already used for bill $used. Check the payment again.")
+                }
+            }
+        }
         require(validPayments.isNotEmpty()) { "Enter at least one payment amount" }
         val totalTendered = validPayments.sumOf { it.amountPaise }
         val khataTendered = validPayments.filter { it.method == PaymentMethod.KHATA }.sumOf { it.amountPaise }
@@ -1014,8 +1306,9 @@ class KiranaRepository(private val dao: KiranaDao) {
             paidPaise = netPaidNonKhata,
             changeDuePaise = changeDue,
             paymentStatus = paymentStatus,
-            syncStatus = if (isOfflineMode) SyncStatus.OFFLINE else SyncStatus.SYNCED,
-            notes = notes
+            syncStatus = if (ctx.tenant.cloudEnabled) SyncStatus.PENDING_SYNC else if (isOfflineMode) SyncStatus.OFFLINE else SyncStatus.SYNCED,
+            notes = notes,
+            deviceCode = if (ctx.tenant.cloudEnabled) deviceCode else null
         )
     }
 

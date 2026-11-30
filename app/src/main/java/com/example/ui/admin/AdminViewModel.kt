@@ -10,6 +10,8 @@ import com.example.data.local.TenantUsageStats
 import com.example.data.local.UserEntity
 import com.example.data.repository.KiranaRepository
 import com.example.data.session.SessionPreferences
+import com.example.data.cloud.CloudStatus
+import com.example.data.cloud.SyncEngine
 import com.example.domain.SubscriptionRules
 import com.example.domain.SubscriptionStatus
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -57,8 +59,12 @@ data class PlatformSummary(
 @OptIn(ExperimentalCoroutinesApi::class)
 class AdminViewModel(
     private val repository: KiranaRepository,
-    private val sessionPreferences: SessionPreferences
+    private val sessionPreferences: SessionPreferences,
+    private val syncEngine: SyncEngine? = null
 ) : ViewModel() {
+
+    /** Live when the console is connected to the cloud; "Local only" for a phone-only install. */
+    val cloudStatus: StateFlow<CloudStatus> = repository.cloud.status
 
     private val _events = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val events = _events.asSharedFlow()
@@ -77,6 +83,7 @@ class AdminViewModel(
                 if (id != null && user == null) sessionPreferences.clearSession()
                 _admin.value = user
                 if (user != null) _usesDefaultPassword.value = repository.isAdminUsingDefaultPassword()
+                if (user != null) syncEngine?.startAdmin() else syncEngine?.stopAdmin()
             }
         }
     }
@@ -95,8 +102,11 @@ class AdminViewModel(
         if (a == null) flowOf(emptyList()) else repository.observeTenantUsageStats(a)
     }
 
-    val stores: StateFlow<List<AdminStoreRow>> = combine(tenants, usage, plans) { t, u, p ->
-        val statsById = u.associateBy { it.tenantId }
+    private val cloudStats: Flow<Map<String, TenantUsageStats>> = syncEngine?.cloudStats ?: flowOf(emptyMap())
+
+    val stores: StateFlow<List<AdminStoreRow>> = combine(tenants, usage, plans, cloudStats) { t, u, p, cs ->
+        // Cloud stores report their own usage; phone-only stores are counted from this phone's data
+        val statsById = u.associateBy { it.tenantId } + cs
         val planById = p.associateBy { it.id }
         val now = System.currentTimeMillis()
         t.map { tenant ->
@@ -262,15 +272,20 @@ class AdminViewModel(
     }
 
     fun logout() {
-        viewModelScope.launch { sessionPreferences.clearSession() }
+        viewModelScope.launch {
+            syncEngine?.stopAll()
+            repository.cloud.signOut()
+            sessionPreferences.clearSession()
+        }
     }
 
     class Factory(
         private val repository: KiranaRepository,
-        private val sessionPreferences: SessionPreferences
+        private val sessionPreferences: SessionPreferences,
+        private val syncEngine: SyncEngine? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T =
-            AdminViewModel(repository, sessionPreferences) as T
+            AdminViewModel(repository, sessionPreferences, syncEngine) as T
     }
 }

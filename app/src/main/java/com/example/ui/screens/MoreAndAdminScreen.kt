@@ -102,6 +102,8 @@ fun MoreHubScreen(
     val plans by viewModel.subscriptionPlans.collectAsStateWithLifecycle()
     var showPassword by remember { mutableStateOf(false) }
     var confirmLogout by remember { mutableStateOf(false) }
+    var showMoveToCloud by remember { mutableStateOf(false) }
+    val cloud by viewModel.cloudState.collectAsStateWithLifecycle()
     val tenant = tenantContext.tenant
     val status = SubscriptionRules.effectiveStatus(tenant)
     val (chipBg, chipFg) = subscriptionColors(status)
@@ -190,6 +192,33 @@ fun MoreHubScreen(
             }
         }
 
+        if (cloud.available) {
+            item { SectionHeader("Cloud sync") }
+            item {
+                KCard {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.Sync, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(if (cloud.storeOnCloud) "Real-time sync is on" else "This store is only on this phone", fontWeight = FontWeight.SemiBold)
+                            Text(
+                                if (cloud.storeOnCloud) "Bills, stock, customers and staff update live on every phone of this store."
+                                else "Move it to the cloud to bill from several phones and keep a backup.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        com.example.ui.components.CloudStatusPill(cloud.status)
+                    }
+                    if (!cloud.storeOnCloud && tenantContext.role == UserRole.OWNER) {
+                        Button(onClick = { showMoveToCloud = true }, modifier = Modifier.fillMaxWidth().testTag("move_to_cloud_button")) {
+                            Text("Move store to cloud")
+                        }
+                    }
+                }
+            }
+        }
+
         item { SectionHeader("App") }
         item { SettingsRow(Icons.Default.Key, "Change password", "Your login for all stores", onClick = { showPassword = true }) }
         item {
@@ -218,6 +247,33 @@ fun MoreHubScreen(
             onDismiss = { showPassword = false }
         )
     }
+    if (showMoveToCloud) {
+        var pwd by remember { mutableStateOf("") }
+        var error by remember { mutableStateOf<String?>(null) }
+        var busy by remember { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { if (!busy) showMoveToCloud = false },
+            title = { Text("Move ${tenant.name} to the cloud?") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                    Text("• All products, customers, khata and bills are uploaded and kept in sync.", style = MaterialTheme.typography.bodySmall)
+                    Text("• You can sign in on any phone with your mobile number and password.", style = MaterialTheme.typography.bodySmall)
+                    Text("• Staff need a cloud PIN: open Staff & roles and set one for each person.", style = MaterialTheme.typography.bodySmall)
+                    Text("• Your plan restarts as a 14-day trial; request your plan and the KiranaHub team approves it.", style = MaterialTheme.typography.bodySmall)
+                    PasswordField(pwd, { pwd = it }, "Your password")
+                }
+            },
+            confirmButton = {
+                Button(enabled = !busy && pwd.isNotBlank(), onClick = {
+                    busy = true
+                    viewModel.moveStoreToCloud(pwd, { busy = false; showMoveToCloud = false }, { error = it; busy = false })
+                }) { Text(if (busy) "Moving…" else "Move to cloud") }
+            },
+            dismissButton = { TextButton(enabled = !busy, onClick = { showMoveToCloud = false }) { Text("Cancel") } }
+        )
+    }
+
     if (confirmLogout) {
         ConfirmDialog(
             title = "Sign out?",
@@ -504,6 +560,8 @@ fun StaffManagementScreen(
     editing?.let { member ->
         var role by remember(member.membershipId) { mutableStateOf(member.role) }
         var active by remember(member.membershipId) { mutableStateOf(member.isActive) }
+        var cloudPin by remember(member.membershipId) { mutableStateOf("") }
+        var cloudMsg by remember(member.membershipId) { mutableStateOf<String?>(null) }
         AlertDialog(
             onDismissRequest = { editing = null },
             title = { Text(member.fullName) },
@@ -519,6 +577,16 @@ fun StaffManagementScreen(
                     }
                     if (!active) {
                         Text("They will be signed out and cannot use this store.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    }
+                    if (tenantContext.tenant.cloudEnabled) {
+                        HorizontalDivider()
+                        Text("Cloud login", style = MaterialTheme.typography.labelMedium)
+                        Text("Set a PIN so ${member.fullName} can sign in on any phone. Needed once after moving the store to the cloud.", style = MaterialTheme.typography.bodySmall)
+                        cloudMsg?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary) }
+                        PasswordField(cloudPin, { cloudPin = it }, "Login PIN (min 4)", numeric = true)
+                        OutlinedButton(enabled = cloudPin.length >= 4, onClick = {
+                            viewModel.enableStaffOnCloud(member.membershipId, cloudPin, { cloudMsg = "Cloud login ready"; cloudPin = "" }, { cloudMsg = it })
+                        }) { Text("Set cloud PIN") }
                     }
                 }
             },

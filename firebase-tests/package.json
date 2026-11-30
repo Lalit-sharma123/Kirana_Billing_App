@@ -1,0 +1,13 @@
+{
+  "name": "kiranahub-firestore-rules-tests",
+  "private": true,
+  "type": "module",
+  "description": "Checks firestore.rules in the Firestore emulator: who can read and change what.",
+  "scripts": {
+    "test": "firebase emulators:exec --only firestore --project demo-kiranahub --config ../firebase.json \"node rules.test.mjs ../firestore.rules\""
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^4.0.0",
+    "firebase": "^11.0.0"
+  }
+}

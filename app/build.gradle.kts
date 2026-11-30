@@ -1,3 +1,4 @@
+import java.util.Properties
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
 
 plugins {
@@ -21,6 +22,15 @@ android {
     versionName = "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+    // Optional: point the app at a local Firebase Emulator Suite instead of a real project.
+    // Set firebase.emulator.host=10.0.2.2 in local.properties (10.0.2.2 = your computer, seen from the Android emulator).
+    val localProps = Properties().apply {
+      val f = rootProject.file("local.properties")
+      if (f.exists()) f.inputStream().use { load(it) }
+    }
+    val emulatorHost = localProps.getProperty("firebase.emulator.host") ?: System.getenv("FIREBASE_EMULATOR_HOST") ?: ""
+    buildConfigField("String", "FIREBASE_EMULATOR_HOST", "\"$emulatorHost\"")
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -85,7 +95,11 @@ googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.W
 // This makes it easy to add them back in the future if needed.
 dependencies {
   implementation(platform(libs.androidx.compose.bom))
-  // implementation(platform(libs.firebase.bom))
+  // Firebase: real-time cloud sync (active only when app/google-services.json exists or FIREBASE_EMULATOR_HOST is set)
+  implementation(platform(libs.firebase.bom))
+  implementation(libs.firebase.firestore)
+  implementation(libs.firebase.auth)
+  implementation(libs.kotlinx.coroutines.play.services)
   // implementation(libs.accompanist.permissions)
   implementation(libs.androidx.activity.compose)
   implementation(libs.androidx.camera.camera2)

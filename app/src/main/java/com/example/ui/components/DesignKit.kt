@@ -543,3 +543,48 @@ fun InteractiveBarChart(
         }
     }
 }
+
+/** Scannable barcode (EAN-13 or Code 128) with the digits underneath, on a white card. */
+@Composable
+fun BarcodeImage(code: String, modifier: Modifier = Modifier, height: Int = 70) {
+    val modules = remember(code) { runCatching { com.example.util.BarcodeTools.modules(code) }.getOrNull() }
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(Color.White)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        if (modules == null) {
+            Text("Invalid barcode", color = Color.Red, style = MaterialTheme.typography.labelSmall)
+            return@Column
+        }
+        Canvas(Modifier.fillMaxWidth().height(height.dp)) {
+            val w = size.width / modules.size
+            modules.forEachIndexed { x, dark ->
+                if (dark) drawRect(Color.Black, Offset(x * w, 0f), Size(w + 0.4f, size.height))
+            }
+        }
+        Text(code, color = Color.Black, style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMono))
+    }
+}
+
+/** Small pill showing real-time sync state: Live / Offline – will sync / Local only. */
+@Composable
+fun CloudStatusPill(status: com.example.data.cloud.CloudStatus, onDark: Boolean = false, modifier: Modifier = Modifier) {
+    val dot = when (status) {
+        com.example.data.cloud.CloudStatus.ONLINE -> Color(0xFF22C55E)
+        com.example.data.cloud.CloudStatus.OFFLINE -> Color(0xFFF59E0B)
+        com.example.data.cloud.CloudStatus.NOT_CONFIGURED -> Color(0xFF94A3B8)
+    }
+    val bg = if (onDark) Color.White.copy(alpha = 0.18f) else MaterialTheme.colorScheme.surfaceVariant
+    val fg = if (onDark) Color.White else MaterialTheme.colorScheme.onSurfaceVariant
+    Row(
+        modifier = modifier.clip(RoundedCornerShape(50)).background(bg).padding(horizontal = 10.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(Modifier.size(8.dp).clip(CircleShape).background(dot))
+        Spacer(Modifier.width(6.dp))
+        Text(status.label, style = MaterialTheme.typography.labelSmall, color = fg, fontWeight = FontWeight.SemiBold)
+    }
+}
