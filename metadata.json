@@ -1,0 +1,6 @@
+{
+  "name": "KiranaHub",
+  "description": "Multi-tenant smart Kirana POS billing, loose-item weight pricing, inventory, customer Khata, and digital receipts platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

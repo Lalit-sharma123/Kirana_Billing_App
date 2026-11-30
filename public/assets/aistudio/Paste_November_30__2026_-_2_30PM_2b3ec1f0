@@ -1,0 +1,1790 @@
+# MASTER DEVELOPMENT PROMPT — KIRANAHUB
+## Multi-Tenant Smart Kirana Billing, POS & Local Commerce SaaS Platform
+
+Act as a senior software architect, full-stack developer, database engineer, mobile application developer, UI/UX designer, security engineer, and DevOps engineer.
+
+Build a complete, production-oriented, multi-tenant SaaS platform for Indian Kirana stores.
+
+The platform will allow multiple independent Kirana stores to register and use our service to manage products, scan barcodes, bill packaged products, bill loose products such as rice/dal/sugar/flour by weight or quantity, manage inventory, track sales, manage customers, and generate digital receipts.
+
+The platform owner (Super Admin) will provide this software as a service to multiple shopkeepers through subscriptions.
+
+Do not build this as a single-shop application. Build a scalable multi-store platform with strict data isolation between tenants.
+
+---
+
+# 1. PROJECT OBJECTIVE
+
+Build a digital ecosystem for local Kirana stores.
+
+The system must support three primary user categories:
+
+1. Platform Super Admin
+2. Kirana Store Owner and Store Staff
+3. Customers
+
+The platform should provide a fast billing experience for small grocery stores that may have:
+
+- Barcode-based packaged products
+- Loose products without barcodes
+- Products sold by weight
+- Products sold by pieces
+- Products sold by packets
+- Products sold by liters
+- Products with different purchase and selling prices
+- Discounts
+- Cash payments
+- UPI payments
+- Offline billing capability
+- Digital bills
+- Inventory management
+- Sales reporting
+
+The platform must be designed mobile-first because most small shopkeepers will use an Android smartphone.
+
+---
+
+# 2. TECHNOLOGY STACK
+
+Use the following technologies unless there is a strong technical reason to choose otherwise.
+
+## Frontend
+
+### Shopkeeper application
+- Flutter
+- Dart
+- Material 3
+- Responsive layouts for phones and tablets
+- Riverpod for state management
+- GoRouter for navigation
+- Dio for API communication
+- Local SQLite database using Drift or an equivalent robust SQLite library
+- Camera-based barcode scanner using ML Kit or a maintained Flutter barcode scanning package
+- Secure token storage
+- Offline-first billing architecture
+
+### Customer application
+
+Prefer a responsive web application for the initial customer platform.
+
+- React
+- TypeScript
+- Vite
+- Tailwind CSS
+- React Router
+- TanStack Query
+- Responsive mobile-first UI
+- PWA support where practical
+
+Customers should not be forced to install an app to view their digital bill or access a shop's online catalog.
+
+### Super Admin dashboard
+
+- React
+- TypeScript
+- Vite
+- Tailwind CSS
+- Reusable component architecture
+- Dashboard analytics
+- Responsive web interface
+
+The Super Admin dashboard and Customer Web application may share a frontend monorepo, but maintain separate routes, layouts, permissions, and modules.
+
+---
+
+# 3. BACKEND ARCHITECTURE
+
+Use:
+
+- Python
+- FastAPI
+- Pydantic
+- SQLAlchemy 2.x
+- Alembic migrations
+- PostgreSQL
+- Redis for caching, rate limiting, and appropriate background tasks
+- Celery or another appropriate task queue if background processing becomes necessary
+- JWT access tokens
+- Refresh token rotation
+- Password hashing using Argon2 or a secure equivalent
+- Structured logging
+- API versioning
+
+Architecture should be modular and domain-based.
+
+Recommended backend structure:
+
+backend/
+    app/
+        main.py
+        core/
+            config.py
+            security.py
+            permissions.py
+            tenant_context.py
+            logging.py
+            exceptions.py
+        api/
+            v1/
+                router.py
+                endpoints/
+        modules/
+            auth/
+            tenants/
+            stores/
+            users/
+            products/
+            categories/
+            barcode/
+            inventory/
+            billing/
+            payments/
+            customers/
+            suppliers/
+            purchase_orders/
+            reports/
+            subscriptions/
+            notifications/
+            digital_receipts/
+            audit_logs/
+        models/
+        schemas/
+        repositories/
+        services/
+        middleware/
+        integrations/
+        tasks/
+    migrations/
+    tests/
+
+Maintain clear separation of:
+
+- API layer
+- Validation layer
+- Business logic
+- Service layer
+- Repository/data access layer
+- Database models
+- External integrations
+
+Do not place all business logic inside API endpoint functions.
+
+Do not create one massive file containing the entire backend.
+
+---
+
+# 4. MULTI-TENANT SAAS SYSTEM
+
+This is one of the most critical requirements.
+
+One backend and one platform must support multiple independent stores.
+
+Example:
+
+Tenant A:
+- Sharma Kirana Store
+- Products
+- Bills
+- Inventory
+- Employees
+- Customers
+
+Tenant B:
+- Gupta General Store
+- Completely different products
+- Different prices
+- Different inventory
+- Different employees
+- Different customers
+
+Tenant A must NEVER be able to access Tenant B's private information.
+
+## Tenant identification
+
+Create a tenant/store context for authenticated users.
+
+Every shop-specific record must be linked to its tenant/store through a tenant identifier.
+
+Tenant identification must come from the authenticated context and validated membership—not from an arbitrary tenant ID supplied by the client.
+
+Implement tenant isolation at multiple layers:
+
+- Authentication
+- Authorization
+- Service layer
+- Repository layer
+- Database query layer
+- PostgreSQL Row-Level Security where appropriate and practical
+
+Avoid relying exclusively on frontend filtering.
+
+Every tenant-scoped query must enforce tenant ownership.
+
+Create tests specifically to prove that one store cannot read, update, delete, or access another store's data.
+
+Support a user who may eventually have access to multiple stores.
+
+---
+
+# 5. AUTHENTICATION AND USER MANAGEMENT
+
+Implement secure authentication and authorization.
+
+## Registration
+
+Allow a new shop owner to register with:
+
+- Full name
+- Mobile number
+- Email (optional initially)
+- Password or OTP-based authentication
+- Shop name
+- Shop address
+- City
+- State
+- PIN code
+- Business type
+
+Registration flow:
+
+1. User enters personal information.
+2. Verify phone number using OTP.
+3. Create account.
+4. Create tenant/shop.
+5. Assign owner role.
+6. Create default settings.
+7. Create default categories or configurable starter data.
+8. Start a trial subscription.
+9. Redirect to onboarding.
+
+Do not hardcode OTP values in production.
+
+Support a development OTP provider and a production SMS provider through an abstraction layer.
+
+## Roles
+
+Create role-based access control.
+
+Roles:
+
+- Super Admin
+- Store Owner
+- Store Manager
+- Cashier
+- Inventory Manager
+
+Allow permission-based restrictions.
+
+Example:
+
+Cashier:
+- Create bills
+- Add products to cart
+- View relevant product information
+- Record payments
+
+Cashier must not:
+- Change subscription
+- Access sensitive store analytics
+- Modify all purchase costs
+- Delete critical records
+
+Store Owner:
+- Full access to own store
+- Manage staff
+- Manage products
+- View reports
+- Manage subscriptions
+
+---
+
+# 6. SHOP ONBOARDING
+
+After registration, guide the shopkeeper through onboarding.
+
+Screens:
+
+1. Create store profile
+2. Enter store details
+3. Choose language
+4. Configure currency
+5. Configure billing preferences
+6. Add products
+7. Import products using CSV/Excel
+8. Set loose-item products and rates
+9. Configure taxes if applicable
+10. Choose receipt format
+11. Start billing
+
+Store configuration must include:
+
+- Store name
+- Store logo
+- Store address
+- Contact number
+- GSTIN (optional)
+- Business type
+- Currency (default INR)
+- Time zone
+- Default tax settings
+- Receipt footer
+- Default payment methods
+- Invoice numbering configuration
+
+Do not force GST registration details on small shops that are not registered.
+
+---
+
+# 7. PRODUCT MANAGEMENT
+
+Create a complete product management module.
+
+Products can be classified as:
+
+1. Packaged barcode products
+2. Loose products
+3. Products with no barcode
+4. Products sold by weight
+5. Products sold by volume
+6. Products sold by pieces
+7. Products sold by packs
+
+## Product fields
+
+- Product ID
+- Tenant ID
+- Product name
+- Product description
+- SKU
+- Barcode
+- Category
+- Brand
+- Purchase price
+- Selling price
+- MRP (optional)
+- Tax rate (optional)
+- Unit type
+- Stock quantity
+- Minimum stock level
+- Product image
+- Active/inactive status
+- Created date
+- Updated date
+
+## Product units
+
+Support:
+
+- Piece
+- Packet
+- Box
+- Gram
+- Kilogram
+- Milliliter
+- Liter
+- Dozen
+- Meter
+- Custom unit
+
+Support unit conversion where appropriate.
+
+Examples:
+
+1 kg = 1000 grams
+
+1 liter = 1000 milliliters
+
+Conversions must be accurate and avoid floating-point monetary calculation errors.
+
+Use Decimal or fixed-precision database types for money and quantities where appropriate.
+
+## Product creation
+
+Allow the shopkeeper to:
+
+- Create a product manually
+- Scan a barcode during product creation
+- Search for an existing barcode in their own catalog
+- Edit prices
+- Edit stock
+- Add product images
+- Assign category
+- Import products from CSV/Excel
+- Bulk update prices
+- Archive products
+
+Barcode uniqueness should be scoped appropriately to a store or product catalog. A barcode may exist in multiple tenants, but a store must not accidentally create conflicting duplicate products in its own catalog.
+
+---
+
+# 8. BARCODE SCANNER
+
+Implement camera-based barcode scanning.
+
+The mobile app must:
+
+1. Open the phone camera.
+2. Display a scanner frame.
+3. Detect supported barcodes.
+4. Read the barcode value.
+5. Search the local product database first.
+6. If found, add the product to the current cart.
+7. If not found, optionally query a configured external product data source.
+8. If still not found, display a product registration screen.
+
+Supported formats should include common retail formats:
+
+- EAN-13
+- EAN-8
+- UPC-A
+- UPC-E
+- Code 128
+- QR only when used for supported application purposes
+
+Do not assume that every QR code is a product barcode.
+
+## Scan UX
+
+- Use a camera permission explanation.
+- Provide manual barcode entry as a fallback.
+- Prevent duplicate scans from adding products multiple times accidentally.
+- Allow repeat scans to increment quantity when appropriate.
+- Provide sound/vibration feedback optionally.
+- Handle camera errors gracefully.
+- Allow scanning multiple products continuously.
+- Provide a torch/flash toggle.
+- Return to billing screen quickly.
+
+---
+
+# 9. LOOSE PRODUCT BILLING
+
+This is a core feature.
+
+Many Kirana items do not have a barcode.
+
+Examples:
+
+- Rice
+- Wheat
+- Toor Dal
+- Moong Dal
+- Chana Dal
+- Sugar
+- Flour
+- Salt
+- Dry fruits
+- Spices
+
+Create a dedicated Loose Product Billing module.
+
+Each loose product must support:
+
+- Product name
+- Selling price
+- Rate unit
+- Quantity unit
+- Category
+- Optional stock
+- Optional quick quantity buttons
+
+Example:
+
+Product: Toor Dal
+
+Selling rate: ₹140 per kg
+
+The customer buys: 500 grams
+
+Calculation:
+
+500 g / 1000 × ₹140 = ₹70
+
+The amount must be calculated automatically.
+
+## Supported rate configurations
+
+Examples:
+
+- ₹140/kg
+- ₹40/500g
+- ₹15/250g
+- ₹90/liter
+- ₹12/piece
+
+The product must allow the shopkeeper to select or configure the price unit.
+
+## Quick quantity selection
+
+Provide buttons:
+
+- 100 g
+- 250 g
+- 500 g
+- 750 g
+- 1 kg
+- 2 kg
+- 5 kg
+
+The shopkeeper must also be able to enter a custom quantity.
+
+## Billing UX
+
+When the shopkeeper taps a loose item:
+
+Show:
+
+- Product name
+- Rate
+- Quantity
+- Unit
+- Total amount
+
+Allow:
+
+- Increasing/decreasing quantity
+- Custom quantity entry
+- Rate adjustment when authorized
+- Remove item
+- Add item to cart
+
+Example:
+
+Rice
+Rate: ₹60/kg
+
+Quantity: 2.5 kg
+
+Total: ₹150
+
+Do not require the shopkeeper to calculate the amount manually.
+
+---
+
+# 10. BILLING / POS MODULE
+
+Create a fast point-of-sale interface.
+
+The billing screen should be the primary screen after the shopkeeper logs in.
+
+## Billing layout
+
+Header:
+
+- Shop name
+- Current date/time
+- Bill number
+- New bill
+- Bill history
+
+Main actions:
+
+- Scan Barcode
+- Search Product
+- Loose Items
+- Quick Products
+
+Cart:
+
+- Product name
+- Unit
+- Quantity
+- Rate
+- Discount
+- Line total
+- Edit
+- Remove
+
+Bill summary:
+
+- Subtotal
+- Item discounts
+- Bill discount
+- Tax if applicable
+- Grand total
+- Amount received
+- Balance/change due
+
+Actions:
+
+- Save bill
+- Complete bill
+- Print
+- Share receipt
+- Cancel bill
+
+## Billing logic
+
+For packaged products:
+
+Line total = Selling price × Quantity
+
+For weight-based products:
+
+Line total = Quantity in selected unit × Rate converted to compatible pricing unit
+
+Bill total:
+
+Subtotal = Sum of line totals
+
+Grand total = Subtotal − discounts + applicable taxes
+
+Ensure that:
+
+- All monetary calculations use decimal precision.
+- Prices are validated.
+- Quantities cannot be negative.
+- Empty carts cannot be completed.
+- Bills cannot accidentally be submitted multiple times.
+- Completed bills are immutable by default.
+- Corrections use a controlled void/refund/adjustment process.
+- Stock changes are transactionally consistent.
+- Bill numbers are unique within the store.
+- Failed billing transactions do not leave partial inventory changes.
+
+## Payment types
+
+Support:
+
+- Cash
+- UPI
+- Card
+- Credit/Khata
+- Split payment
+
+Allow a bill to be paid using multiple payment methods.
+
+Example:
+
+Total: ₹650
+
+Cash: ₹200
+
+UPI: ₹450
+
+Record payment status:
+
+- Paid
+- Partially paid
+- Unpaid
+- Refunded
+
+For cash payments, calculate the amount returned when the customer pays more than the bill total.
+
+---
+
+# 11. INVENTORY MANAGEMENT
+
+Create a stock management module.
+
+Features:
+
+- Current stock
+- Stock adjustment
+- Stock additions
+- Stock deductions
+- Stock movement history
+- Low stock notifications
+- Inventory valuation
+- Product-wise stock reports
+
+Stock must be updated after a completed sale.
+
+Loose products must support weight-based inventory.
+
+Example:
+
+Current rice stock: 50 kg
+
+Customer purchases: 2.5 kg
+
+Remaining stock: 47.5 kg
+
+Stock adjustment must support:
+
+- Opening inventory
+- Purchase
+- Sale
+- Return
+- Damage
+- Expired goods
+- Manual correction
+
+Every stock movement should have a reason and audit record.
+
+Do not modify stock silently.
+
+Create stock movement records rather than only changing a stock quantity field.
+
+---
+
+# 12. CUSTOMER MANAGEMENT
+
+Create a customer module that is optional during billing.
+
+The shopkeeper should be able to create a bill without registering a customer.
+
+Customer fields:
+
+- Customer ID
+- Tenant ID
+- Name
+- Phone
+- Address (optional)
+- Email (optional)
+- Notes
+- Created date
+
+Features:
+
+- Add customer
+- Search customer
+- Attach customer to bill
+- View customer's bill history
+- Track customer credit/Khata
+- View outstanding amount
+- Record credit payment
+
+Customer information must be isolated by tenant.
+
+A customer of one shop should not automatically have their information exposed to another shop.
+
+---
+
+# 13. DIGITAL RECEIPTS
+
+Generate a digital receipt for completed bills.
+
+Receipt should contain:
+
+- Store name
+- Store logo
+- Address
+- Contact number
+- GST details if configured
+- Bill number
+- Date/time
+- Items
+- Quantity
+- Unit
+- Rate
+- Discount
+- Total
+- Payment information
+- Optional QR code
+- Footer message
+
+Allow:
+
+- PDF generation
+- WhatsApp sharing through supported share mechanisms
+- SMS link optionally
+- Thermal printer integration later
+- QR-based receipt verification
+
+Digital receipt links should use secure, non-guessable tokens.
+
+Do not expose database IDs as public receipt authorization.
+
+---
+
+# 14. CUSTOMER WEB PLATFORM
+
+Build a customer-facing platform that does not require the customer to have a shopkeeper account.
+
+Customers may:
+
+- Open a digital bill link
+- View a receipt
+- View a shop's public profile
+- Browse products where the shop enables a public catalog
+- Search participating shops
+- View shop location and contact information
+- Add products to a shopping list
+- Request an order from a shop (future feature)
+- Repeat previous shopping lists (future feature)
+
+## Customer privacy
+
+Customer registration should be optional.
+
+Do not force customers to register just to view their receipt.
+
+Use OTP verification for features requiring a customer account.
+
+Customers should only see public shop data and their own authorized data.
+
+Do not create a centralized cross-shop purchase history without clear user consent, appropriate access controls, and a valid privacy basis.
+
+## Public shop catalog
+
+Each store may optionally enable:
+
+- Public store profile
+- Public catalog
+- Product availability indicators
+- Contact button
+- Location
+- Store hours
+- Ordering request
+
+The shopkeeper controls what information is public.
+
+---
+
+# 15. SUBSCRIPTION & SAAS MANAGEMENT
+
+Implement subscription management.
+
+The platform owner provides the service to stores on a monthly or yearly subscription basis.
+
+## Subscription plans
+
+Plans must be configurable from the Super Admin dashboard.
+
+Example plan structure:
+
+Free Trial:
+- Trial duration
+- Basic billing
+- Product management
+- Limited reporting
+
+Starter:
+- Barcode billing
+- Loose item billing
+- Bill history
+- Digital receipts
+
+Pro:
+- Inventory management
+- Sales analytics
+- Customer management
+- Export reports
+- Printer support
+
+Business:
+- Multiple employees
+- Multiple registers/devices
+- Advanced analytics
+- Multiple branches if enabled
+
+Do not hardcode subscription pricing into application business logic.
+
+Store plan details and entitlements in the database.
+
+## Subscription features
+
+- Start free trial
+- Trial expiration
+- Monthly subscription
+- Annual subscription
+- Renewal
+- Upgrade
+- Downgrade
+- Cancellation
+- Grace period
+- Payment status
+- Subscription history
+- Feature access control
+- Usage limits
+
+Support payment gateway integration through an abstraction layer.
+
+Use a payment gateway suitable for India, such as Razorpay, after configuring credentials.
+
+Do not store card details.
+
+Do not mark a subscription as paid based solely on the frontend payment success screen.
+
+Verify payments using authenticated webhook events and server-side gateway verification.
+
+If a subscription expires:
+
+- Preserve the store's historical bills.
+- Allow permitted read-only access.
+- Provide renewal functionality.
+- Do not unexpectedly delete store data.
+- Implement a clear and configurable billing grace period.
+
+---
+
+# 16. SUPER ADMIN DASHBOARD
+
+Create a secure admin panel for the platform owner.
+
+## Admin dashboard overview
+
+Display:
+
+- Total registered shops
+- Active subscriptions
+- Trial shops
+- Expired subscriptions
+- Monthly recurring revenue
+- Subscription conversion rate
+- Total bills created
+- Total transactions
+- Recently registered stores
+
+## Admin modules
+
+### Store management
+- Search stores
+- View store profile
+- View subscription status
+- Activate/deactivate access where legally and operationally appropriate
+- View usage metrics
+- Manage account support
+
+### Subscription management
+- Create plans
+- Edit plans
+- View subscriptions
+- Apply permitted discounts
+- View payment records
+- Manage trials
+
+### Platform analytics
+- Total shops
+- Monthly growth
+- Subscription revenue
+- Churn
+- Product usage
+- Bill volume
+
+### Support management
+- Support tickets
+- Store complaints
+- Bug reports
+- Account issues
+
+### Security
+- Audit log
+- Admin activity
+- Failed logins
+- Suspicious account activity
+
+Super Admin must not access private store/customer data casually.
+
+Administrative data access should be permission-controlled and audited.
+
+---
+
+# 17. REPORTING & ANALYTICS
+
+Provide store-level reports.
+
+## Sales dashboard
+
+- Today's sales
+- Yesterday's sales
+- Weekly sales
+- Monthly sales
+- Number of bills
+- Average bill value
+- Cash collected
+- UPI collected
+- Credit sales
+
+## Product analytics
+
+- Top-selling products
+- Slow-moving products
+- Sales by category
+- Quantity sold
+- Revenue by product
+
+## Inventory analytics
+
+- Current stock
+- Low-stock products
+- Stock value
+- Stock movements
+- Inventory loss
+
+## Date filters
+
+- Today
+- Yesterday
+- Last 7 days
+- Last 30 days
+- This month
+- Custom date range
+
+Reports must be tenant-scoped.
+
+---
+
+# 18. DATABASE DESIGN
+
+Use PostgreSQL.
+
+Design normalized relational tables with proper:
+
+- Primary keys
+- Foreign keys
+- Unique constraints
+- Indexes
+- Check constraints
+- Created timestamps
+- Updated timestamps
+- Tenant identifiers
+- Appropriate numeric precision
+- Soft deletion where appropriate
+- Audit history where needed
+
+Suggested initial tables:
+
+## Platform
+
+- tenants
+- stores
+- users
+- tenant_memberships
+- roles
+- permissions
+- role_permissions
+- user_roles
+
+## Products
+
+- products
+- product_barcodes
+- product_categories
+- product_units
+- product_unit_conversions
+- product_prices
+
+## Inventory
+
+- inventory
+- stock_movements
+- inventory_adjustments
+
+## Billing
+
+- bills
+- bill_items
+- bill_discounts
+- bill_payments
+- bill_number_sequences
+- bill_voids
+- refunds
+
+## Customers
+
+- customers
+- customer_credit_accounts
+- customer_credit_transactions
+
+## Suppliers
+
+- suppliers
+- purchase_orders
+- purchase_order_items
+- goods_receipts
+
+## SaaS
+
+- subscription_plans
+- plan_features
+- tenant_subscriptions
+- subscription_events
+- payment_transactions
+- payment_webhook_events
+
+## Platform
+
+- audit_logs
+- notifications
+- support_tickets
+- store_settings
+- receipt_settings
+- public_store_settings
+
+## Important database requirements
+
+1. Use UUIDs or appropriately designed identifiers.
+2. Ensure tenant-scoped unique constraints.
+3. Index barcode lookup.
+4. Index bill date and store ID.
+5. Index product name for store-level search.
+6. Use PostgreSQL numeric types for money.
+7. Use database transactions for bill completion and stock movement.
+8. Avoid N+1 query problems.
+9. Support pagination.
+10. Avoid loading entire product catalogs into memory.
+11. Create proper Alembic migrations.
+12. Avoid storing redundant totals without a clear consistency strategy.
+13. If storing bill totals for historical accuracy, preserve the pricing snapshot on bill items.
+14. Store product name, rate, unit, tax and discount snapshots on bill items so historical bills remain correct even if the product changes later.
+
+---
+
+# 19. API DESIGN
+
+Use versioned APIs:
+
+/api/v1/
+
+Implement REST APIs.
+
+## Authentication
+
+POST /api/v1/auth/register
+
+POST /api/v1/auth/login
+
+POST /api/v1/auth/refresh
+
+POST /api/v1/auth/logout
+
+POST /api/v1/auth/verify-otp
+
+POST /api/v1/auth/request-otp
+
+GET /api/v1/auth/me
+
+## Store
+
+POST /api/v1/stores
+
+GET /api/v1/stores/current
+
+PATCH /api/v1/stores/current
+
+GET /api/v1/stores/current/settings
+
+PATCH /api/v1/stores/current/settings
+
+## Products
+
+POST /api/v1/products
+
+GET /api/v1/products
+
+GET /api/v1/products/{product_id}
+
+PATCH /api/v1/products/{product_id}
+
+DELETE /api/v1/products/{product_id}
+
+GET /api/v1/products/barcode/{barcode}
+
+POST /api/v1/products/import
+
+POST /api/v1/products/bulk-price-update
+
+## Categories
+
+POST /api/v1/categories
+
+GET /api/v1/categories
+
+PATCH /api/v1/categories/{category_id}
+
+DELETE /api/v1/categories/{category_id}
+
+## Billing
+
+POST /api/v1/bills
+
+GET /api/v1/bills
+
+GET /api/v1/bills/{bill_id}
+
+POST /api/v1/bills/{bill_id}/complete
+
+POST /api/v1/bills/{bill_id}/void
+
+POST /api/v1/bills/{bill_id}/refund
+
+GET /api/v1/bills/{bill_id}/receipt
+
+POST /api/v1/bills/{bill_id}/share
+
+## Inventory
+
+GET /api/v1/inventory
+
+GET /api/v1/inventory/low-stock
+
+POST /api/v1/inventory/adjustments
+
+GET /api/v1/inventory/movements
+
+## Customers
+
+POST /api/v1/customers
+
+GET /api/v1/customers
+
+GET /api/v1/customers/{customer_id}
+
+GET /api/v1/customers/{customer_id}/bills
+
+POST /api/v1/customers/{customer_id}/credit-payment
+
+## Reports
+
+GET /api/v1/reports/dashboard
+
+GET /api/v1/reports/sales
+
+GET /api/v1/reports/products
+
+GET /api/v1/reports/inventory
+
+## Subscription
+
+GET /api/v1/subscriptions/current
+
+GET /api/v1/subscriptions/plans
+
+POST /api/v1/subscriptions/checkout
+
+POST /api/v1/subscriptions/cancel
+
+POST /api/v1/subscriptions/renew
+
+## Admin
+
+GET /api/v1/admin/dashboard
+
+GET /api/v1/admin/tenants
+
+GET /api/v1/admin/subscriptions
+
+GET /api/v1/admin/payments
+
+GET /api/v1/admin/audit-logs
+
+POST /api/v1/admin/plans
+
+PATCH /api/v1/admin/plans/{plan_id}
+
+This list is a starting point. Design additional endpoints as needed.
+
+Provide OpenAPI documentation with clear request and response schemas.
+
+---
+
+# 20. MOBILE APP SCREENS
+
+Create the following screens for the shopkeeper.
+
+## Authentication
+
+- Splash screen
+- Login
+- Register
+- OTP verification
+- Forgot password
+
+## Onboarding
+
+- Create store
+- Store profile
+- Billing configuration
+- Add initial products
+- Import products
+- Subscription/trial screen
+
+## Main application
+
+- Dashboard
+- Billing/POS
+- Barcode scanner
+- Product search
+- Loose item selection
+- Add loose item
+- Add/edit product
+- Product catalog
+- Category management
+- Inventory
+- Customers
+- Customer credit/Khata
+- Bill history
+- Bill detail
+- Sales reports
+- Settings
+- Subscription
+- Staff management
+
+## Navigation
+
+Use an intuitive bottom navigation for primary modules.
+
+Example:
+
+- Home
+- Billing
+- Products
+- Reports
+- More
+
+Billing should be easily accessible with minimal taps.
+
+---
+
+# 21. FRONTEND DESIGN SYSTEM
+
+Create a polished, professional, modern UI.
+
+The app is intended for small business owners, not technical users.
+
+## Design principles
+
+- Simple
+- Fast
+- Clean
+- Easy to understand
+- Large touch targets
+- Readable typography
+- Minimal unnecessary animations
+- High contrast
+- Accessible
+- Responsive
+
+Use a modern retail POS design.
+
+Suggested visual direction:
+
+- Light theme by default for usability in bright shop environments
+- Dark mode optional
+- Primary color: green or emerald, representing retail/success
+- Neutral backgrounds
+- Clear pricing hierarchy
+- Large bill total
+- Easy-to-access barcode scanning
+- Large quantity controls
+- Clear payment buttons
+
+Avoid:
+
+- Overcomplicated dashboards
+- Too many nested menus
+- Excessive gradients
+- Small buttons
+- Fake charts
+- Decorative animations that slow down billing
+
+The billing screen must be optimized for speed.
+
+Create reusable components:
+
+- AppButton
+- ProductCard
+- ProductSearch
+- BarcodeScanner
+- CartItem
+- QuantitySelector
+- LooseItemDialog
+- BillSummary
+- PaymentDialog
+- ReceiptPreview
+- DashboardCard
+- EmptyState
+- LoadingState
+- ErrorState
+- ConfirmationDialog
+
+---
+
+# 22. OFFLINE-FIRST SYSTEM
+
+The mobile application must support offline billing.
+
+Local database should maintain:
+
+- Products
+- Categories
+- Price information
+- Inventory snapshot where needed
+- Draft bills
+- Pending completed bills
+- Pending sync events
+- Store settings
+
+Offline capabilities:
+
+- Scan barcodes against the local catalog
+- Search products locally
+- Add loose items
+- Calculate totals
+- Complete bills locally
+- Save receipts locally
+- View recent bills
+
+When internet becomes available:
+
+- Synchronize pending records
+- Retry failed requests
+- Avoid duplicate bills
+- Avoid duplicate inventory deductions
+- Resolve conflicts safely
+- Maintain bill IDs and synchronization status
+
+Implement idempotency for bill completion and synchronization.
+
+Do not assume that network retries mean a new sale.
+
+Provide clear sync status:
+
+- Synced
+- Pending sync
+- Sync failed
+- Offline
+
+Never delete unsynchronized sales merely because a sync failed.
+
+---
+
+# 23. SECURITY REQUIREMENTS
+
+Implement:
+
+- Secure password hashing
+- Access tokens with short expiration
+- Refresh token rotation
+- Secure token storage on mobile
+- Tenant isolation
+- Role-based access control
+- Rate limiting
+- Login attempt protection
+- Input validation
+- SQL injection prevention
+- CORS configuration
+- CSRF protection where applicable
+- Secure public receipt access
+- Audit logging
+- Secret management through environment variables
+- Secure payment webhook verification
+- File upload validation
+- Database backups
+- Appropriate privacy controls
+
+Do not:
+
+- Hardcode secrets
+- Expose database credentials
+- Trust frontend tenant IDs
+- Allow unrestricted file uploads
+- Store payment card details
+- Log passwords or authentication tokens
+- Expose private customer records through public APIs
+
+---
+
+# 24. TESTING
+
+Create automated tests.
+
+## Backend tests
+
+- Registration
+- Authentication
+- OTP verification
+- Authorization
+- Tenant isolation
+- Product CRUD
+- Barcode lookup
+- Loose-item calculations
+- Quantity conversions
+- Discounts
+- Tax calculations
+- Bill completion
+- Payment handling
+- Inventory deduction
+- Stock adjustments
+- Refunds
+- Subscription expiration
+- Payment webhook validation
+- Reports
+- Offline synchronization
+- Duplicate request protection
+
+## Critical tenant-isolation test
+
+Create two tenants.
+
+Tenant A:
+- Product A
+- Bill A
+- Customer A
+
+Tenant B:
+- Product B
+- Bill B
+- Customer B
+
+Attempt to access Tenant B's records using Tenant A credentials.
+
+All unauthorized access must be denied.
+
+Test:
+
+- GET
+- PATCH
+- DELETE
+- Bill access
+- Customer access
+- Inventory access
+- Report access
+
+## Frontend tests
+
+- Form validation
+- Navigation
+- Cart calculation
+- Barcode handling
+- Loose product entry
+- Payment flow
+- Error states
+- Offline states
+- Sync states
+
+---
+
+# 25. DEVOPS AND DEPLOYMENT
+
+Prepare a Docker-based development environment.
+
+Docker Compose should include:
+
+- Backend
+- PostgreSQL
+- Redis
+- Optional background worker
+- Frontend web
+- Reverse proxy if required
+
+Create:
+
+- Dockerfile for backend
+- Dockerfile for frontend
+- docker-compose.yml
+- .env.example
+- Health checks
+- Persistent database volumes
+- Development startup scripts
+- Production deployment documentation
+
+Do not commit secrets.
+
+Use environment variables.
+
+Prepare a deployment architecture that can later run on a VPS or cloud server.
+
+---
+
+# 26. PROJECT STRUCTURE
+
+Use a monorepo structure.
+
+kirana-hub/
+    mobile/
+        shopkeeper_app/
+    web/
+        customer_app/
+        admin_dashboard/
+    backend/
+        app/
+        migrations/
+        tests/
+    infrastructure/
+        docker/
+        nginx/
+        scripts/
+    docs/
+        architecture.md
+        database_schema.md
+        api_documentation.md
+        deployment.md
+        security.md
+    docker-compose.yml
+    .env.example
+    README.md
+
+Keep modules separated.
+
+Do not mix the mobile frontend with backend source code.
+
+Do not generate an unstructured project.
+
+---
+
+# 27. IMPLEMENTATION APPROACH
+
+Do not attempt to generate the entire application in one uncontrolled code dump.
+
+Implement it in structured phases.
+
+## Phase 1 — Foundation
+
+- Project structure
+- Backend setup
+- PostgreSQL setup
+- SQLAlchemy models
+- Alembic migrations
+- Authentication
+- Tenant system
+- Store creation
+- Role-based permissions
+
+## Phase 2 — Products
+
+- Product CRUD
+- Categories
+- Barcode registration
+- Barcode lookup
+- Product search
+- Unit management
+- Loose products
+- Product import
+
+## Phase 3 — Billing
+
+- Billing screen
+- Cart
+- Barcode scanner
+- Loose item billing
+- Quantity calculations
+- Discounts
+- Bill totals
+- Payment methods
+- Bill persistence
+
+## Phase 4 — Inventory
+
+- Stock management
+- Stock movement
+- Sale deduction
+- Purchase additions
+- Adjustments
+- Low-stock alerts
+
+## Phase 5 — Shopkeeper mobile app
+
+- Authentication
+- Onboarding
+- Dashboard
+- Billing
+- Product catalog
+- Inventory
+- Bill history
+
+## Phase 6 — Customer platform
+
+- Digital receipts
+- Public store profiles
+- Public catalog
+- Customer accounts (optional)
+- Customer purchase history with proper authorization
+
+## Phase 7 — SaaS subscriptions
+
+- Trial
+- Subscription plans
+- Payments
+- Renewal
+- Expiration
+- Feature access
+
+## Phase 8 — Admin dashboard
+
+- Store management
+- Subscriptions
+- Platform analytics
+- Support
+- Audit logs
+
+## Phase 9 — Reports
+
+- Sales reports
+- Product reports
+- Inventory reports
+- Financial summaries
+
+## Phase 10 — Production readiness
+
+- Security review
+- Tenant isolation review
+- Automated tests
+- Performance optimization
+- Backups
+- Deployment
+- Monitoring
+- Documentation
+
+---
+
+# 28. AI CODING AGENT RULES
+
+Follow these rules throughout development:
+
+1. First analyze the requirements and produce the architecture.
+2. Identify dependencies and implementation order.
+3. Create the complete folder structure.
+4. Define database schema before implementing complex business logic.
+5. Generate migrations, not only model definitions.
+6. Build modules in phases.
+7. Do not skip backend logic and create only a UI mockup.
+8. Do not use fake API responses for completed features.
+9. Do not use hardcoded sample products as the actual product database.
+10. Do not hardcode subscription prices into application logic.
+11. Do not hardcode tenant IDs.
+12. Do not hardcode shop-specific logic.
+13. Do not put all business logic inside frontend components.
+14. Do not put all backend logic inside main.py.
+15. Do not leave buttons without functionality.
+16. Do not silently ignore errors.
+17. Add proper validation and error handling.
+18. Add loading, empty, success, and failure states.
+19. Add tests for important business logic.
+20. Preserve completed functionality while implementing new modules.
+21. Keep API contracts documented.
+22. Use maintainable code.
+23. Avoid unnecessary abstractions.
+24. Do not add AI features unless explicitly required.
+25. Do not make internet access mandatory for core billing.
+26. Explain file changes and how to run the application.
+27. Never claim a feature is complete if it is only a placeholder.
+28. Ask before introducing expensive cloud services or paid APIs.
+29. Ensure the system works for real Kirana shop workflows, not just demo data.
+30. Keep the architecture extensible for future mobile apps, multiple branches, and customer commerce.
+
+---
+
+# 29. FIRST TASK
+
+Before writing code:
+
+1. Analyze the entire project specification.
+2. Propose the final system architecture.
+3. Explain the tenant isolation approach.
+4. Design the relational database.
+5. Show the entity relationship diagram.
+6. Define the backend modules.
+7. Define frontend application architecture.
+8. Define the API contracts for Phase 1.
+9. Define the offline billing and synchronization strategy.
+10. Create a phased development plan with milestones.
+
+Then begin Phase 1 implementation.
+
+For each implementation phase:
+
+- Explain what is being built.
+- Show the folder/file structure.
+- Implement actual code.
+- Include database migrations.
+- Include validation.
+- Include tests.
+- Include setup and run instructions.
+- Verify that the implemented code is consistent with previously created modules.
+
+Do not stop after producing an architecture document. Continue with actual implementation in a manageable sequence.
+
+The final objective is a functional, secure, multi-tenant Kirana SaaS platform that can be deployed and offered to real shopkeepers as a subscription-based service.
